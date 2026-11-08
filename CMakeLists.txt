@@ -1,0 +1,261 @@
+cmake_minimum_required(VERSION 3.16)
+
+project(nodelock
+    VERSION 1.0.0
+    DESCRIPTION "Offline node-locked licensing for C and C++"
+    LANGUAGES C CXX)
+
+option(NODELOCK_BUILD_TOOLS "Build the vendor and client command line tools" ON)
+option(NODELOCK_BUILD_TESTS "Build the test suite" ON)
+option(NODELOCK_BUILD_SHARED "Also build a shared nodelock library" OFF)
+option(NODELOCK_TPM "Enable TPM support where available" ON)
+option(NODELOCK_COVERAGE "Instrument for coverage (clang MC/DC or gcc gcov)" OFF)
+option(NODELOCK_FAULT_INJECTION "Enable test-only fault injection hooks" OFF)
+option(NODELOCK_BUILD_DOCS "Generate HTML documentation with Doxygen" OFF)
+
+set(NODELOCK_CRYPTO "auto" CACHE STRING
+    "Crypto backend: auto, monocypher or sodium")
+set_property(CACHE NODELOCK_CRYPTO PROPERTY STRINGS auto monocypher sodium)
+
+if(MSVC)
+    add_compile_definitions(_CRT_SECURE_NO_WARNINGS)
+endif()
+
+# Coverage instrumentation differs per compiler:
+#   * MSVC: /Z7 debug info only (use Visual Studio or OpenCppCoverage).
+#   * Clang (non-MSVC driver): native source-based MC/DC coverage.
+#   * GCC: gcov branch coverage; MC/DC is approximated by condition coverage.
+function(nl_apply_coverage target)
+    if(NOT NODELOCK_COVERAGE)
+        return()
+    endif()
+    if(MSVC OR CMAKE_C_SIMULATE_ID STREQUAL "MSVC")
+        target_compile_options(${target} PRIVATE /Z7)
+    elseif(CMAKE_C_COMPILER_ID MATCHES "Clang")
+        target_compile_options(${target} PRIVATE
+            -fprofile-instr-generate -fcoverage-mapping -fcoverage-mcdc
+            -O0 -g)
+        target_link_options(${target} PRIVATE -fprofile-instr-generate)
+    else()
+        target_compile_options(${target} PRIVATE --coverage -O0 -g)
+        target_link_options(${target} PRIVATE --coverage)
+    endif()
+endfunction()
+
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+# ---------------------------------------------------------------------------
+# Crypto backend selection
+# ---------------------------------------------------------------------------
+set(NL_CRYPTO_SOURCES "")
+set(NL_CRYPTO_INCLUDES "")
+set(NL_CRYPTO_LIBS "")
+
+if(NODELOCK_CRYPTO STREQUAL "sodium")
+    set(NL_NEED_SODIUM TRUE)
+elseif(NODELOCK_CRYPTO STREQUAL "auto")
+    find_path(SODIUM_INCLUDE_DIR sodium.h)
+    find_library(SODIUM_LIBRARY NAMES sodium libsodium)
+    if(SODIUM_INCLUDE_DIR AND SODIUM_LIBRARY)
+        set(NL_NEED_SODIUM TRUE)
+    else()
+        set(NL_NEED_SODIUM FALSE)
+    endif()
+else()
+    set(NL_NEED_SODIUM FALSE)
+endif()
+
+if(NL_NEED_SODIUM)
+    if(NOT SODIUM_INCLUDE_DIR OR NOT SODIUM_LIBRARY)
+        find_path(SODIUM_INCLUDE_DIR sodium.h REQUIRED)
+        find_library(SODIUM_LIBRARY NAMES sodium libsodium REQUIRED)
+    endif()
+    set(NL_CRYPTO_SOURCES src/crypto/crypto_sodium.c)
+    set(NL_CRYPTO_INCLUDES ${SODIUM_INCLUDE_DIR})
+    set(NL_CRYPTO_LIBS ${SODIUM_LIBRARY})
+    message(STATUS "NodeLock crypto backend: libsodium (${SODIUM_LIBRARY})")
+else()
+    set(NL_CRYPTO_SOURCES
+        src/crypto/crypto_monocypher.c
+        third_party/monocypher/monocypher.c)
+    set(NL_CRYPTO_INCLUDES third_party/monocypher)
+    message(STATUS "NodeLock crypto backend: bundled Monocypher")
+endif()
+
+# ---------------------------------------------------------------------------
+# Client library (no private-key code)
+# ---------------------------------------------------------------------------
+add_library(nodelock STATIC
+    src/core/base64.c
+    src/core/tlv.c
+    src/core/util.c
+    src/core/key.c
+    src/core/fingerprint.c
+    src/core/node.c
+    src/core/license.c
+    src/core/crl.c
+    src/core/store.c
+    ${NL_CRYPTO_SOURCES})
+
+target_include_directories(nodelock
+    PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<INSTALL_INTERFACE:include>
+    PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${NL_CRYPTO_INCLUDES})
+
+target_link_libraries(nodelock PRIVATE ${NL_CRYPTO_LIBS})
+
+if(WIN32)
+    target_sources(nodelock PRIVATE
+        src/platform/platform_windows.c
+        src/platform/tpm_windows.c)
+    target_link_libraries(nodelock PRIVATE
+        bcrypt crypt32 iphlpapi ncrypt advapi32)
+elseif(UNIX AND NOT APPLE)
+    target_sources(nodelock PRIVATE
+        src/platform/platform_linux.c
+        src/platform/tpm_linux.c)
+    if(NODELOCK_TPM)
+        find_package(PkgConfig QUIET)
+        if(PkgConfig_FOUND)
+            pkg_check_modules(TSS2 QUIET tss2-esys tss2-tctildr tss2-mu)
+        endif()
+        if(TSS2_FOUND)
+            target_compile_definitions(nodelock PRIVATE NODELOCK_HAVE_TSS2)
+            target_include_directories(nodelock PRIVATE ${TSS2_INCLUDE_DIRS})
+            target_link_libraries(nodelock PRIVATE ${TSS2_LIBRARIES})
+            message(STATUS "NodeLock TPM: tpm2-tss enabled")
+        else()
+            message(STATUS "NodeLock TPM: tpm2-tss not found, Linux TPM disabled")
+        endif()
+    endif()
+else()
+    message(FATAL_ERROR "NodeLock supports Windows and Linux")
+endif()
+
+if(NODELOCK_FAULT_INJECTION)
+    target_sources(nodelock PRIVATE src/platform/fault_inject.c)
+    target_compile_definitions(nodelock PUBLIC NODELOCK_FAULT_INJECTION=1)
+    message(STATUS "NodeLock fault injection: enabled (test builds only)")
+endif()
+
+nl_apply_coverage(nodelock)
+
+# ---------------------------------------------------------------------------
+# Vendor signing library (private keys; never ship to customers)
+# ---------------------------------------------------------------------------
+add_library(nodelock_sign STATIC src/core/sign.c)
+target_include_directories(nodelock_sign
+    PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<INSTALL_INTERFACE:include>
+    PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${NL_CRYPTO_INCLUDES})
+target_link_libraries(nodelock_sign PUBLIC nodelock)
+
+nl_apply_coverage(nodelock_sign)
+
+# ---------------------------------------------------------------------------
+# Tools
+# ---------------------------------------------------------------------------
+if(NODELOCK_BUILD_TOOLS)
+    add_executable(nodelock-nodekey
+        src/tools/nodelock-nodekey.c
+        src/tools/cli.c)
+    target_link_libraries(nodelock-nodekey PRIVATE nodelock)
+    target_include_directories(nodelock-nodekey PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src)
+
+    add_executable(nodelock-inspect
+        src/tools/nodelock-inspect.c
+        src/tools/cli.c)
+    target_link_libraries(nodelock-inspect PRIVATE nodelock)
+    target_include_directories(nodelock-inspect PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src)
+
+    add_executable(nodelock-issue
+        src/tools/nodelock-issue.c
+        src/tools/cli.c)
+    target_link_libraries(nodelock-issue PRIVATE nodelock_sign nodelock)
+    target_include_directories(nodelock-issue PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src)
+
+    foreach(tool nodelock-nodekey nodelock-inspect nodelock-issue)
+        nl_apply_coverage(${tool})
+    endforeach()
+
+    install(TARGETS nodelock-nodekey nodelock-inspect nodelock-issue
+            RUNTIME DESTINATION bin)
+endif()
+
+# ---------------------------------------------------------------------------
+# Documentation
+# ---------------------------------------------------------------------------
+if(NODELOCK_BUILD_DOCS)
+    find_package(Doxygen REQUIRED)
+    configure_file(
+        ${CMAKE_CURRENT_SOURCE_DIR}/docs/Doxyfile.in
+        ${CMAKE_CURRENT_BINARY_DIR}/Doxyfile
+        @ONLY)
+    add_custom_target(nodelock-docs
+        COMMAND ${DOXYGEN_EXECUTABLE} ${CMAKE_CURRENT_BINARY_DIR}/Doxyfile
+        WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+        COMMENT "Generating NodeLock HTML documentation"
+        VERBATIM)
+    message(STATUS "NodeLock documentation: ${CMAKE_CURRENT_BINARY_DIR}/docs/html/index.html")
+endif()
+
+# ---------------------------------------------------------------------------
+# Tests
+# ---------------------------------------------------------------------------
+if(NODELOCK_BUILD_TESTS)
+    enable_testing()
+    add_executable(nodelock-tests
+        tests/test_runner.c
+        tests/test_util.c
+        tests/test_key.c
+        tests/test_node.c
+        tests/test_license.c
+        tests/test_crl.c
+        tests/test_sign.c
+        tests/test_store.c
+        tests/test_platform.c
+        tests/test_mcdc.c
+        tests/test_mcdc_more.c
+        tests/test_fault.c)
+    target_link_libraries(nodelock-tests PRIVATE nodelock_sign nodelock)
+    target_include_directories(nodelock-tests PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+    nl_apply_coverage(nodelock-tests)
+    add_test(NAME unit COMMAND nodelock-tests)
+
+    if(NODELOCK_BUILD_TOOLS)
+        add_test(NAME cli_e2e
+            COMMAND ${CMAKE_COMMAND}
+                -DNODELOCK_NODEKEY=$<TARGET_FILE:nodelock-nodekey>
+                -DNODELOCK_ISSUE=$<TARGET_FILE:nodelock-issue>
+                -DNODELOCK_INSPECT=$<TARGET_FILE:nodelock-inspect>
+                -DWORKDIR=${CMAKE_CURRENT_BINARY_DIR}/cli_e2e
+                -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/cli_e2e.cmake)
+    endif()
+endif()
+
+# ---------------------------------------------------------------------------
+# Install
+# ---------------------------------------------------------------------------
+install(TARGETS nodelock nodelock_sign
+        ARCHIVE DESTINATION lib
+        LIBRARY DESTINATION lib
+        RUNTIME DESTINATION bin)
+install(DIRECTORY include/nodelock DESTINATION include)
+install(FILES LICENSE README.md docs/USER_MANUAL.md
+        DESTINATION share/doc/nodelock)
+install(FILES third_party/monocypher/LICENCE.md
+        DESTINATION share/doc/nodelock RENAME monocypher-LICENCE.md)

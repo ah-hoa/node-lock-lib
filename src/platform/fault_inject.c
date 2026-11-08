@@ -1,0 +1,319 @@
+/*
+ * NodeLock - test-only fault injection and virtual file system.
+ *
+ * SPDX-License-Identifier: MIT
+ */
+#include "platform/fault_inject.h"
+
+#ifdef NODELOCK_FAULT_INJECTION
+
+#include "nodelock/nodelock.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+#define NL_FI_MAX_FILES 32
+#define NL_FI_PATH_MAX 256
+
+typedef struct nl_fi_file {
+    char path[NL_FI_PATH_MAX];
+    uint8_t *data;
+    size_t len;
+    int error;
+    int used;
+} nl_fi_file;
+
+static struct {
+    int tpm_available; /* -1: real probe */
+    int fail_left[NL_FI_OP_COUNT];
+    int fail_errno[NL_FI_OP_COUNT];
+    int eintr_left[NL_FI_OP_COUNT];
+    char path_filter[NL_FI_PATH_MAX];
+    int time_set;
+    int64_t time_value;
+    nl_fi_file files[NL_FI_MAX_FILES];
+} g_fi = {-1};
+
+static int fi_copy(char *dst, size_t cap, const char *src) {
+    size_t len;
+    if (dst == NULL || cap == 0 || src == NULL) {
+        return -1;
+    }
+    len = strlen(src);
+    if (len >= cap) {
+        return -1;
+    }
+    memcpy(dst, src, len + 1u);
+    return 0;
+}
+
+static void fi_write_u32le(uint8_t *out, uint32_t value) {
+    out[0] = (uint8_t)(value & 0xFFu);
+    out[1] = (uint8_t)((value >> 8) & 0xFFu);
+    out[2] = (uint8_t)((value >> 16) & 0xFFu);
+    out[3] = (uint8_t)((value >> 24) & 0xFFu);
+}
+
+static uint32_t fi_read_u32le(const uint8_t *in) {
+    return (uint32_t)in[0] | ((uint32_t)in[1] << 8) |
+           ((uint32_t)in[2] << 16) | ((uint32_t)in[3] << 24);
+}
+
+void nl_fi_clear_files(void) {
+    size_t i;
+    for (i = 0; i < NL_FI_MAX_FILES; ++i) {
+        free(g_fi.files[i].data);
+        memset(&g_fi.files[i], 0, sizeof(g_fi.files[i]));
+    }
+}
+
+void nl_fi_reset(void) {
+    memset(g_fi.fail_left, 0, sizeof(g_fi.fail_left));
+    memset(g_fi.fail_errno, 0, sizeof(g_fi.fail_errno));
+    memset(g_fi.eintr_left, 0, sizeof(g_fi.eintr_left));
+    g_fi.path_filter[0] = '\0';
+    g_fi.time_set = 0;
+    g_fi.time_value = 0;
+    g_fi.tpm_available = -1;
+    nl_fi_clear_files();
+}
+
+void nl_fi_fail(nl_fi_op op, int errno_value, int count) {
+    if (op < 0 || op >= NL_FI_OP_COUNT || count == 0) {
+        return;
+    }
+    g_fi.fail_errno[op] = errno_value;
+    g_fi.fail_left[op] = count;
+}
+
+void nl_fi_fail_once(nl_fi_op op, int errno_value) {
+    nl_fi_fail(op, errno_value, 1);
+}
+
+void nl_fi_eintr(nl_fi_op op, int count) {
+    if (op < 0 || op >= NL_FI_OP_COUNT || count <= 0) {
+        return;
+    }
+    g_fi.eintr_left[op] = count;
+}
+
+void nl_fi_path_filter(const char *substring) {
+    if (substring == NULL) {
+        g_fi.path_filter[0] = '\0';
+        return;
+    }
+    (void)fi_copy(g_fi.path_filter, sizeof(g_fi.path_filter), substring);
+}
+
+void nl_fi_set_time(int64_t unix_seconds) {
+    g_fi.time_set = 1;
+    g_fi.time_value = unix_seconds;
+}
+
+void nl_fi_clear_time(void) { g_fi.time_set = 0; }
+
+void nl_fi_set_tpm_available(int available) {
+    g_fi.tpm_available = available < 0 ? -1 : (available != 0);
+}
+
+int nl_fi_should_fail(nl_fi_op op, const char *path) {
+    int left;
+    if (op < 0 || op >= NL_FI_OP_COUNT) {
+        return 0;
+    }
+    if (g_fi.path_filter[0] != '\0' && path != NULL &&
+        strstr(path, g_fi.path_filter) == NULL) {
+        return 0;
+    }
+    left = g_fi.fail_left[op];
+    if (left == 0) {
+        return 0;
+    }
+    if (left > 0) {
+        g_fi.fail_left[op] = left - 1;
+    }
+    return 1;
+}
+
+int nl_fi_should_eintr(nl_fi_op op) {
+    if (op < 0 || op >= NL_FI_OP_COUNT || g_fi.eintr_left[op] <= 0) {
+        return 0;
+    }
+    g_fi.eintr_left[op]--;
+    return 1;
+}
+
+int nl_fi_errno_value(nl_fi_op op, int fallback) {
+    if (op < 0 || op >= NL_FI_OP_COUNT || g_fi.fail_errno[op] == 0) {
+        return fallback;
+    }
+    return g_fi.fail_errno[op];
+}
+
+int nl_fi_time_is_set(void) { return g_fi.time_set; }
+
+int64_t nl_fi_time_value(void) { return g_fi.time_value; }
+
+int nl_fi_tpm_override(void) { return g_fi.tpm_available; }
+
+int nl_fi_add_file(const char *path, const void *data, size_t len) {
+    size_t i;
+    uint8_t *copy;
+    if (path == NULL || (data == NULL && len != 0)) {
+        return -1;
+    }
+    for (i = 0; i < NL_FI_MAX_FILES; ++i) {
+        if (!g_fi.files[i].used) {
+            if (fi_copy(g_fi.files[i].path, sizeof(g_fi.files[i].path),
+                        path) != 0) {
+                return -1;
+            }
+            copy = (uint8_t *)malloc(len == 0 ? 1u : len);
+            if (copy == NULL) {
+                return -1;
+            }
+            if (len != 0) {
+                memcpy(copy, data, len);
+            }
+            g_fi.files[i].data = copy;
+            g_fi.files[i].len = len;
+            g_fi.files[i].error = 0;
+            g_fi.files[i].used = 1;
+            return 0;
+        }
+    }
+    return -1;
+}
+
+int nl_fi_add_file_error(const char *path, int status) {
+    size_t i;
+    if (path == NULL) {
+        return -1;
+    }
+    for (i = 0; i < NL_FI_MAX_FILES; ++i) {
+        if (!g_fi.files[i].used) {
+            if (fi_copy(g_fi.files[i].path, sizeof(g_fi.files[i].path),
+                        path) != 0) {
+                return -1;
+            }
+            g_fi.files[i].data = NULL;
+            g_fi.files[i].len = 0;
+            g_fi.files[i].error = status;
+            g_fi.files[i].used = 1;
+            return 0;
+        }
+    }
+    return -1;
+}
+
+int nl_fi_file_lookup(const char *path, const uint8_t **data, size_t *len,
+                      int *status) {
+    size_t i;
+    if (path == NULL) {
+        return 0;
+    }
+    for (i = 0; i < NL_FI_MAX_FILES; ++i) {
+        if (g_fi.files[i].used &&
+            strcmp(g_fi.files[i].path, path) == 0) {
+            if (status != NULL) {
+                *status = g_fi.files[i].error;
+            }
+            if (data != NULL) {
+                *data = g_fi.files[i].data;
+            }
+            if (len != NULL) {
+                *len = g_fi.files[i].len;
+            }
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Fake TPM backend                                                   */
+/* ------------------------------------------------------------------ */
+
+int nl_fi_tpm_available_value(void) { return g_fi.tpm_available; }
+
+int nl_fi_tpm_kind_fake(char *out, size_t out_cap) {
+    if (out == NULL || out_cap == 0) {
+        return NL_E_INVALID_ARGUMENT;
+    }
+    if (fi_copy(out, out_cap, "fi-tpm") != 0) {
+        return NL_E_BUFFER_TOO_SMALL;
+    }
+    return NL_OK;
+}
+
+int nl_fi_tpm_ek_hash_fake(uint8_t out[32]) {
+    size_t i;
+    if (out == NULL) {
+        return NL_E_INVALID_ARGUMENT;
+    }
+    if (nl_fi_should_fail(NL_FI_TPM_EK, NULL)) {
+        return NL_E_TPM;
+    }
+    for (i = 0; i < 32u; ++i) {
+        out[i] = (uint8_t)(0xA5u ^ (uint8_t)i);
+    }
+    return NL_OK;
+}
+
+int nl_fi_tpm_seal_fake(const uint8_t *data, size_t len, uint8_t **out,
+                        size_t *out_len) {
+    uint8_t *buf;
+    if (data == NULL || out == NULL || out_len == NULL) {
+        return NL_E_INVALID_ARGUMENT;
+    }
+    *out = NULL;
+    *out_len = 0;
+    if (nl_fi_should_fail(NL_FI_TPM_SEAL, NULL) || len > 0xFFFFFFFFu) {
+        return NL_E_TPM;
+    }
+    buf = (uint8_t *)malloc(8u + len);
+    if (buf == NULL) {
+        return NL_E_NO_MEMORY;
+    }
+    memcpy(buf, "NLS1", 4u);
+    fi_write_u32le(buf + 4u, (uint32_t)len);
+    if (len != 0) {
+        memcpy(buf + 8u, data, len);
+    }
+    *out = buf;
+    *out_len = 8u + len;
+    return NL_OK;
+}
+
+int nl_fi_tpm_unseal_fake(const uint8_t *data, size_t len, uint8_t **out,
+                          size_t *out_len) {
+    uint32_t inner;
+    uint8_t *buf;
+    if (data == NULL || out == NULL || out_len == NULL) {
+        return NL_E_INVALID_ARGUMENT;
+    }
+    *out = NULL;
+    *out_len = 0;
+    if (nl_fi_should_fail(NL_FI_TPM_UNSEAL, NULL)) {
+        return NL_E_TPM;
+    }
+    if (len < 8u || memcmp(data, "NLS1", 4u) != 0) {
+        return NL_E_TPM;
+    }
+    inner = fi_read_u32le(data + 4u);
+    if ((size_t)inner != len - 8u) {
+        return NL_E_TPM;
+    }
+    buf = (uint8_t *)malloc(inner == 0 ? 1u : inner);
+    if (buf == NULL) {
+        return NL_E_NO_MEMORY;
+    }
+    if (inner != 0) {
+        memcpy(buf, data + 8u, inner);
+    }
+    *out = buf;
+    *out_len = inner;
+    return NL_OK;
+}
+
+#endif /* NODELOCK_FAULT_INJECTION */

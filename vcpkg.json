@@ -1,0 +1,25 @@
+{
+  "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg-tool/main/docs/vcpkg.schema.json",
+  "name": "nodelock",
+  "version-string": "1.0.0",
+  "description": "Offline node-locked licensing for C and C++ on Windows and Linux",
+  "license": "MIT",
+  "dependencies": [],
+  "features": {
+    "sodium": {
+      "description": "Use libsodium instead of the bundled Monocypher backend (configure with -DNODELOCK_CRYPTO=sodium)",
+      "dependencies": [
+        "libsodium"
+      ]
+    },
+    "tpm": {
+      "description": "Enable Linux TPM support through tpm2-tss (configure with -DNODELOCK_TPM=ON)",
+      "dependencies": [
+        {
+          "name": "tss2",
+          "platform": "linux"
+        }
+      ]
+    }
+  }
+}

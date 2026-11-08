@@ -1,0 +1,137 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    name: Linux ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: GCC / Monocypher
+            cc: gcc
+            cxx: g++
+            backend: monocypher
+          - name: Clang / libsodium
+            cc: clang
+            cxx: clang++
+            backend: sodium
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build pkg-config libsodium-dev
+
+      - name: Configure
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=${{ matrix.cc }} \
+            -DCMAKE_CXX_COMPILER=${{ matrix.cxx }} \
+            -DNODELOCK_CRYPTO=${{ matrix.backend }} \
+            -DNODELOCK_FAULT_INJECTION=ON
+
+      - name: Build
+        run: cmake --build build --parallel
+
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Install
+        run: |
+          cmake --install build --prefix "$PWD/install"
+          test -f install/include/nodelock/nodelock.h
+          test -f install/lib/libnodelock.a
+          test -f install/share/doc/nodelock/LICENSE
+
+  linux-tpm:
+    name: Linux TPM build (tpm2-tss)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build pkg-config libtss2-dev
+
+      - name: Configure
+        run: |
+          set -o pipefail
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DNODELOCK_CRYPTO=monocypher \
+            -DNODELOCK_TPM=ON \
+            -DNODELOCK_FAULT_INJECTION=ON 2>&1 | tee configure.log
+          grep -q "tpm2-tss enabled" configure.log
+
+      - name: Build
+        run: cmake --build build --parallel
+
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+
+  windows:
+    name: Windows MSVC
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure
+        run: |
+          cmake -S . -B build -G "Visual Studio 17 2022" -A x64 `
+            -DNODELOCK_CRYPTO=monocypher `
+            -DNODELOCK_FAULT_INJECTION=ON
+
+      - name: Build
+        run: cmake --build build --config Release --parallel
+
+      - name: Test
+        run: ctest --test-dir build -C Release --output-on-failure
+
+      - name: Install
+        run: |
+          cmake --install build --config Release --prefix "$PWD/install"
+          if (-not (Test-Path "install/include/nodelock/nodelock.h")) { exit 1 }
+          if (-not (Test-Path "install/share/doc/nodelock/LICENSE")) { exit 1 }
+
+  coverage:
+    name: Clang MC/DC coverage
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang llvm ninja-build
+
+      - name: Coverage (MC/DC >= 80%)
+        env:
+          CLANG: clang
+          CXX: clang++
+          LLVM_COV: llvm-cov
+          LLVM_PROFDATA: llvm-profdata
+          MCDC_MIN: "80"
+        run: bash scripts/coverage-clang.sh
+
+      - name: Upload coverage reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mcdc-report
+          path: |
+            build-cov/profdata/mcdc-summary.txt
+            build-cov/profdata/mcdc.txt
+          if-no-files-found: warn

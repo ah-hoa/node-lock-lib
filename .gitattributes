@@ -1,0 +1,30 @@
+# Normalize line endings in the repository to LF so the tree is identical on
+# every platform, and force text handling for the file types we ship.
+* text=auto eol=lf
+
+*.c            text eol=lf
+*.h            text eol=lf
+*.hpp          text eol=lf
+*.cpp          text eol=lf
+*.cc           text eol=lf
+*.cmake        text eol=lf
+CMakeLists.txt text eol=lf
+*.md           text eol=lf
+*.json         text eol=lf
+*.yml          text eol=lf
+*.yaml         text eol=lf
+*.sh           text eol=lf
+*.in           text eol=lf
+LICENSE        text eol=lf
+.gitignore     text eol=lf
+.gitattributes text eol=lf
+
+# Windows-only helper scripts keep CRLF.
+*.bat          text eol=crlf
+*.cmd          text eol=crlf
+*.ps1          text eol=crlf
+
+# Binary assets are never touched.
+*.png          binary
+*.jpg          binary
+*.ico          binary

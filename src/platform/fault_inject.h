@@ -1,0 +1,101 @@
+/*
+ * NodeLock - test-only fault injection and virtual file system.
+ *
+ * These hooks exist only when NODELOCK_FAULT_INJECTION is defined (CMake
+ * option NODELOCK_FAULT_INJECTION, default OFF).  Production builds contain
+ * no fault-injection code.
+ *
+ * SPDX-License-Identifier: MIT
+ */
+#ifndef NODELOCK_FAULT_INJECT_H
+#define NODELOCK_FAULT_INJECT_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef NODELOCK_FAULT_INJECTION
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef enum nl_fi_op {
+    NL_FI_OPEN = 0,
+    NL_FI_READ,
+    NL_FI_WRITE,
+    NL_FI_FSTAT,
+    NL_FI_FSYNC,
+    NL_FI_CLOSE,
+    NL_FI_RENAME,
+    NL_FI_UNLINK,
+    NL_FI_MKDIR,
+    NL_FI_FOPEN,
+    NL_FI_RANDOM,
+    NL_FI_TPM_EK,
+    NL_FI_TPM_SEAL,
+    NL_FI_TPM_UNSEAL,
+    NL_FI_OP_COUNT
+} nl_fi_op;
+
+/* Clear all rules, the path filter, the time override and the virtual files. */
+void nl_fi_reset(void);
+
+/* Make the next `count` calls to op fail.  count < 0 means every call.
+ * errno_value is used by the POSIX layer; pass 0 for the default (EIO). */
+void nl_fi_fail(nl_fi_op op, int errno_value, int count);
+void nl_fi_fail_once(nl_fi_op op, int errno_value);
+
+/* Return EINTR from the next `count` calls before normal behaviour resumes. */
+void nl_fi_eintr(nl_fi_op op, int count);
+
+/* Restrict file-operation faults to paths containing `substring`.
+ * NULL or "" removes the filter. */
+void nl_fi_path_filter(const char *substring);
+
+/* Force nl_platform_time_unix() to return a fixed value. */
+void nl_fi_set_time(int64_t unix_seconds);
+void nl_fi_clear_time(void);
+
+/* Force nl_platform_tpm_available(): -1 restores the real probe. */
+void nl_fi_set_tpm_available(int available);
+
+/* Virtual files override nl_platform_read_file(), the Linux small-file reader,
+ * and fopen() in the Linux machine collector.  add_file copies the data. */
+int nl_fi_add_file(const char *path, const void *data, size_t len);
+/* Make a virtual path fail with the given nl_status (e.g. NL_E_IO). */
+int nl_fi_add_file_error(const char *path, int status);
+void nl_fi_clear_files(void);
+
+/* --- platform-layer helpers ------------------------------------------ */
+
+/* 1 when a call to op (optionally for path) should fail.  Consumes one
+ * occurrence for finite rules. */
+int nl_fi_should_fail(nl_fi_op op, const char *path);
+int nl_fi_should_eintr(nl_fi_op op);
+int nl_fi_errno_value(nl_fi_op op, int fallback);
+
+int nl_fi_time_is_set(void);
+int64_t nl_fi_time_value(void);
+int nl_fi_tpm_override(void); /* -1 real probe, otherwise forced value */
+
+/* 1 when the path is overridden.  *status is 0 for a successful virtual file
+ * or the nl_status the caller should return. */
+int nl_fi_file_lookup(const char *path, const uint8_t **data, size_t *len,
+                      int *status);
+
+/* Fake TPM backend used when the availability probe is forced to 1. */
+int nl_fi_tpm_available_value(void);
+int nl_fi_tpm_kind_fake(char *out, size_t out_cap);
+int nl_fi_tpm_ek_hash_fake(uint8_t out[32]);
+int nl_fi_tpm_seal_fake(const uint8_t *data, size_t len, uint8_t **out,
+                        size_t *out_len);
+int nl_fi_tpm_unseal_fake(const uint8_t *data, size_t len, uint8_t **out,
+                          size_t *out_len);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* NODELOCK_FAULT_INJECTION */
+
+#endif /* NODELOCK_FAULT_INJECT_H */

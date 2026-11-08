@@ -1,0 +1,586 @@
+# NodeLock
+
+Offline, node-locked licensing for C and C++ applications on Windows and
+Linux.
+
+NodeLock lets a vendor issue a signed license that is bound to a specific
+machine. Verification happens entirely on the customer machine: no network
+call, no license server, and no vendor secret ever ships to the client. The
+library is small, dependency-free by default (bundled Monocypher), and exposes
+both a C API and a header-only C++17 RAII wrapper.
+
+- **Offline** — licenses are self-contained and verified locally.
+- **Node-locked** — a fuzzy 2-of-3 hardware fingerprint tolerates small
+  hardware changes while still pinning the license to one machine.
+- **Signed** — Ed25519 signatures; the private key lives only in vendor tools.
+- **Feature and version aware** — per-feature entitlements, expiry, grace
+  periods, and maximum program version.
+- **Two delivery formats** — a copy-pasteable text key (`NLL1....`) or a
+  compact binary file.
+- **Revocable offline** — signed certificate revocation lists (CRLs).
+- **Clock-tamper resistant** — a machine-bound high-water-mark store detects
+  wall-clock rollback.
+- **TPM aware** — TPM endorsement keys can join the fingerprint and TPM
+  sealing can protect the clock record where hardware is available.
+
+## Contents
+
+- [Requirements](#requirements)
+- [Building](#building)
+- [Quick start](#quick-start)
+- [Command line tools](#command-line-tools)
+- [Client integration](#client-integration)
+- [Fingerprint policy](#fingerprint-policy)
+- [License terms](#license-terms)
+- [Clock rollback protection](#clock-rollback-protection)
+- [TPM behaviour](#tpm-behaviour)
+- [Wire formats](#wire-formats)
+- [Testing and coverage](#testing-and-coverage)
+- [Documentation](#documentation)
+- [Security notes](#security-notes)
+- [Repository layout](#repository-layout)
+- [Licences](#licences)
+
+## Requirements
+
+| Component | Requirement |
+| --- | --- |
+| Compiler | MSVC 2019+ (Windows), GCC 9+ or Clang 10+ (Linux) |
+| Language | C11 for the library, C++17 for the wrapper |
+| Build system | CMake 3.16+ |
+| Crypto | Bundled Monocypher 4.0.2 (default) or libsodium |
+| TPM (optional, Linux) | `tpm2-tss` (`tss2-esys`, `tss2-tctildr`, `tss2-mu`) |
+
+Only Windows and Linux are supported; the build stops with an error on other
+platforms.
+
+## Building
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --config Release
+ctest --test-dir build -C Release --output-on-failure
+```
+
+On Windows with Visual Studio generators:
+
+```powershell
+cmake -S . -B build-msvc -G "Visual Studio 17 2022" -A x64
+cmake --build build-msvc --config Release
+ctest --test-dir build-msvc -C Release --output-on-failure
+```
+
+### CMake options
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `NODELOCK_BUILD_TOOLS` | `ON` | Build `nodelock-nodekey`, `nodelock-issue`, `nodelock-inspect`. |
+| `NODELOCK_BUILD_TESTS` | `ON` | Build the unit suite and the CLI end-to-end test. |
+| `NODELOCK_BUILD_SHARED` | `OFF` | Reserved for a shared `nodelock` build. |
+| `NODELOCK_TPM` | `ON` | Probe for TPM support (tpm2-tss on Linux). |
+| `NODELOCK_COVERAGE` | `OFF` | Instrument for coverage (Clang MC/DC or GCC gcov). |
+| `NODELOCK_FAULT_INJECTION` | `OFF` | Enable test-only fault injection and the virtual file system. |
+| `NODELOCK_BUILD_DOCS` | `OFF` | Generate HTML API documentation with Doxygen. |
+| `NODELOCK_CRYPTO` | `auto` | `auto`, `monocypher`, or `sodium`. |
+
+### Crypto backends
+
+`NODELOCK_CRYPTO=auto` (the default) prefers libsodium when it can be found and
+otherwise falls back to the bundled Monocypher. Pin a backend explicitly when
+you need reproducible builds:
+
+```sh
+# Bundled Monocypher, no external dependency
+cmake -S . -B build -DNODELOCK_CRYPTO=monocypher
+
+# System libsodium (must be discoverable)
+cmake -S . -B build -DNODELOCK_CRYPTO=sodium
+```
+
+Both backends implement the same internal interface (Ed25519, BLAKE2b-256,
+XChaCha20-Poly1305, Argon2id, constant-time compare, secure wipe), so license
+and key files are interchangeable between builds.
+
+### Installing
+
+```sh
+cmake --install build --prefix /usr/local
+```
+
+This installs the static `nodelock` and `nodelock_sign` libraries, the public
+headers under `include/nodelock`, the three tools under `bin`, and the README,
+user manual, and licence files under `share/doc/nodelock`.
+
+> `nodelock_sign` contains private-key operations. It is for vendor-side tools
+> only and **must not** be linked into, or shipped with, customer software.
+
+## Quick start
+
+The normal flow has three parties: the customer machine, the vendor key
+material, and the issued license.
+
+```sh
+# 1. Customer: collect a fingerprint and write a node request.
+nodelock-nodekey --product demo-app --out request.txt
+
+# 2. Vendor: create a signing keypair (once).
+nodelock-issue keygen --keypair vendor.key --public vendor.pub --kid 7 \
+    --password "correct horse battery staple"
+
+# 3. Vendor: issue a license bound to the request.
+nodelock-issue issue --keypair vendor.key --password "correct horse battery staple" \
+    --request request.txt --license-id LIC-0001 \
+    --issued-at 2024-01-01 --expires 2035-01-01 \
+    --features "pro,enterprise" --max-version 5 \
+    --out license.txt
+
+# 4. Customer: verify against the local machine.
+nodelock-inspect --key vendor.pub --check license.txt
+```
+
+Ship `vendor.pub` (public key only) inside the application, along with the
+issued license. Never ship `vendor.key`.
+
+## Command line tools
+
+Every tool supports `-v`/`--verbose` (diagnostics on **stderr**, so stdout stays
+machine-readable), `-q`/`--quiet`, `--version`, and `-h`/`--help`.
+
+### `nodelock-nodekey` — collect a node request
+
+Runs on the customer machine and prints an `NLR1....` request. A request is not
+trusted by the vendor; it only carries fingerprint components and a random
+salt.
+
+| Option | Meaning |
+| --- | --- |
+| `--product <id>` | Product id embedded in the request. |
+| `--out <path>` | Write the request to a file instead of stdout. |
+| `--salt <hex>` | Fixed 16-byte salt (32 hex chars); useful for reproducible tests. |
+| `--no-tpm` | Do not include the TPM endorsement key. |
+| `--skip-weak` | Omit weak components (e.g. `cpu_id`). |
+
+`-v` lists every collected component with its salted hash, the chosen policy,
+and the request id.
+
+### `nodelock-issue` — vendor key and license generation
+
+Three subcommands: `keygen`, `issue`, and `crl`. All are vendor-side and need a
+private key file.
+
+```sh
+nodelock-issue keygen --keypair <path> [--public <path>] [--kid <n>] [--password <text>]
+nodelock-issue issue  --keypair <path> (--request <path> | --request-text <text>) [options]
+nodelock-issue crl    --keypair <path> --license-id <id> [--license-id <id> ...] [options]
+```
+
+Common `issue` options:
+
+| Option | Meaning |
+| --- | --- |
+| `--product <id>` | Override the product id from the request. |
+| `--license-id <id>` | Explicit license id (generated when omitted). |
+| `--issued-at <date>` | Issue date `YYYY-MM-DD` (default: today). |
+| `--not-before <date>` | Start date (default: `--issued-at`). |
+| `--expires <date>` | Expiry date `YYYY-MM-DD`. |
+| `--expires-at <unix>` | Expiry as Unix seconds. |
+| `--expires-in-days <n>` | Expiry relative to `--issued-at`. |
+| `--perpetual` | No expiry (the default when no expiry is given). |
+| `--grace-days <n>` | Grace period after expiry. |
+| `--max-version <n>` | Highest allowed program version (`0` = unlimited). |
+| `--serial <n>` | Customer serial number. |
+| `--feature <name>` | Add a licensed feature (repeatable). |
+| `--features <a,b,c>` | Comma-separated feature list. |
+| `--policy <p>` | `strict`, `any`, or `n-of-m` (default). |
+| `--required <n>` | Parts required for `n-of-m` (default 2). |
+| `--binary` | Write the binary `NLLIC` file instead of text. |
+| `--out <path>` | Output path (default: stdout). |
+
+`keygen` writes `<keypair>.pub` when `--public` is omitted and prints the public
+key text in verbose mode. `crl` writes an `NLCRL1....` revocation list and
+accepts `--issued-at` and `--crl-expires`.
+
+### `nodelock-inspect` — parse, verify, and check
+
+Runs on the customer machine (or anywhere) to decode a license. Signature
+verification requires at least one `--key` unless `--no-signature` is given.
+
+| Option | Meaning |
+| --- | --- |
+| `--key <file\|text>` | Vendor public key; repeatable (up to 16). |
+| `--no-signature` | Parse without checking the signature (debug only). |
+| `--check` | Also match the license against this machine. |
+| `--now <date\|unix>` | Evaluation time (default: now). |
+| `--crl <file>` | Enforce a signed revocation list. |
+| `--allow-vm-change` | Accept a VM where the license was issued. |
+
+Exit code `0` means success, `1` means a usage error, and `2` means a
+verification or I/O failure.
+
+## Client integration
+
+### C
+
+```c
+#include "nodelock/nodelock.h"
+
+#include <stdio.h>
+#include <string.h>
+#include <time.h>
+
+int main(void) {
+    nl_key key;
+    nl_verify_options opts;
+    nl_license_info info;
+    nl_status st;
+
+    if (nl_init() != NL_OK) {
+        return 1;
+    }
+    if (nl_public_key_load(&key, "vendor.pub") != NL_OK) {
+        return 1;
+    }
+
+    memset(&opts, 0, sizeof(opts));
+    opts.struct_size = sizeof(opts);
+    opts.keys = &key;
+    opts.key_count = 1;
+    opts.clock_skew_seconds = 300;
+    opts.clock_rollback_tolerance = 300;
+    opts.flags = NL_VERIFY_FLAG_STRICT_CLOCK;
+
+    /* Accepts either an "NLL1...." text key or a file path. */
+    st = nl_check("license.txt", &opts, (int64_t)time(NULL), &info);
+    if (st != NL_OK) {
+        fprintf(stderr, "license check failed: %s\n", nl_status_string(st));
+        return 1;
+    }
+    if (!nl_feature_enabled(&info, "pro")) {
+        fprintf(stderr, "the 'pro' feature is not licensed\n");
+        return 1;
+    }
+    if (!nl_version_allowed(&info, 5)) {
+        fprintf(stderr, "this version is not allowed\n");
+        return 1;
+    }
+    return 0;
+}
+```
+
+`nl_check` is the recommended entry point: it loads the text key or file,
+verifies the signature, applies the fingerprint policy, checks the clock,
+enforces the CRL, and updates the rollback store.
+
+Lower-level calls are also available:
+
+- `nl_license_parse` / `nl_license_load_file` — parse and verify only.
+- `nl_license_check` / `nl_license_check_text` — check an already-parsed
+  license against a machine, clock, and CRL.
+- `nl_machine_collect` — collect fingerprint components yourself.
+- `nl_store_*` — manage the local license file and clock record directly.
+
+`nl_platform_time_unix()` is an internal helper; applications normally pass
+their own current Unix time. `nl_init()` is idempotent and the library also
+initialises lazily.
+
+### C++17
+
+```cpp
+#include "nodelock/nodelock.hpp"
+
+#include <ctime>
+
+using namespace nodelock;
+
+int main() {
+    Key key = Key::from_text(read_file("vendor.pub"));
+    License lic = License::load_file("license.txt", {key},
+                                     300 /* skew */, 300 /* rollback */,
+                                     NL_VERIFY_FLAG_STRICT_CLOCK);
+
+    Machine machine;
+    LicenseInfo info;
+    nl_status st = lic.check(machine, static_cast<std::int64_t>(std::time(nullptr)),
+                             &info);
+    if (st != NL_OK) {
+        throw Error(st, "license check");
+    }
+    if (!info.has_feature("pro")) {
+        return 1;
+    }
+    return 0;
+}
+```
+
+`License`, `Machine`, and `Key` are RAII types; `License` and `Machine` are
+move-only and release their C resources on destruction.
+
+## Fingerprint policy
+
+Fingerprint components are hashed with a keyed BLAKE2b using the request salt,
+then combined into one composite fingerprint. Matching re-collects the local
+components and compares them per part, so unrelated hardware changes do not
+break the license.
+
+| Platform | Component | Strength | Source |
+| --- | --- | --- | --- |
+| Windows | `machine_guid` | strong | `HKLM\SOFTWARE\Microsoft\Cryptography\MachineGuid` |
+| Windows | `system_uuid` | strong | SMBIOS system UUID |
+| Windows | `cpu_id` | weak | Processor identity |
+| Linux | `machine_id` | strong | `/etc/machine-id` |
+| Linux | `system_uuid` | strong | `/sys/class/dmi/id/product_uuid` |
+| Linux | `cpu_id` | weak | `/proc/cpuinfo` |
+| Both | `tpm_ek` | strong | TPM endorsement key hash (when available) |
+
+Policies:
+
+- **`n-of-m`** (default) — at least `required_parts` components must match.
+  `nl_node_request_create` sets `required_parts = 2` when at least two
+  components exist, otherwise `1`.
+- **`any`** — at least one component must match.
+- **`strict`** — every component recorded in the license must match.
+
+A license issued on physical hardware is rejected when checked inside a virtual
+machine unless `NL_VERIFY_FLAG_ALLOW_VM_CHANGE` is set. The reverse direction
+(VM-issued license on physical hardware) is accepted.
+
+## License terms
+
+Each license carries:
+
+- `license_id`, `product_id`, `key_id`, and `format_version`
+- `issued_at`, `not_before`, `expires_at` (`0` = perpetual), `grace_days`
+- `max_version` (`0` = unlimited) and an optional `serial`
+- a list of feature names (up to `NL_MAX_FEATURES`, 64)
+- the salt, composite fingerprint, policy, and per-part hashes
+
+Verification returns `NL_E_NOT_YET_VALID` before `not_before` and
+`NL_E_EXPIRED` after `expires_at + grace_days + clock_skew`. The feature and
+version helpers (`nl_feature_enabled`, `nl_version_allowed`) return `1` for
+allowed and `0` for not allowed; they do not return status codes.
+
+## Clock rollback protection
+
+To make expiry meaningful offline, NodeLock stores the highest wall-clock value
+it has seen for a license id in a machine-bound record:
+
+- **Windows** — DPAPI machine scope, or TPM sealing when a TPM is present.
+- **Linux** — TPM sealing when tpm2-tss and a TPM are available; otherwise a
+  plain copy with `0600` permissions.
+
+On each check the stored high-water mark is compared with the current time. A
+backwards jump larger than `clock_rollback_tolerance` sets
+`info.clock_rollback_detected`. It is fatal (`NL_E_CLOCK_ROLLBACK`) only when
+`NL_VERIFY_FLAG_STRICT_CLOCK` is set and
+`NL_VERIFY_FLAG_IGNORE_CLOCK_ROLLBACK` is not. When a rollback is detected the
+effective time is clamped to the stored high-water mark, so an expired license
+cannot be revived by moving the clock backwards.
+
+The store lives under:
+
+- Windows: `%ProgramData%\NodeLock\<app>` (falling back to
+  `%LOCALAPPDATA%\NodeLock\<app>`).
+- Linux: `$XDG_DATA_HOME/nodelock/<app>` or
+  `~/.local/share/nodelock/<app>`.
+
+The app name must be a safe directory name (letters, digits, `.`, `_`, `-`,
+1–63 characters). `nl_check` derives it from `product_id`, so a product id that
+cannot name a directory simply disables the store (`info.store_available == 0`).
+
+## TPM behaviour
+
+TPM support is opportunistic. When no TPM is available the library continues
+with the software fallback; it never requires a TPM to verify a license.
+
+- **Fingerprint** — when enabled, the endorsement key hash is added as a strong
+  `tpm_ek` component. `--no-tpm` / `NL_MACHINE_FLAG_SKIP_TPM` omits it.
+- **Clock sealing** — the clock record is sealed to the TPM when possible.
+  Unsealing is machine-bound and fails closed if the blob is moved.
+
+Platform details:
+
+- **Windows** uses the CNG Platform Crypto Provider (`MS_PLATFORM_CRYPTO_PROVIDER`)
+  with a persisted RSA seal key and OAEP.
+- **Linux** uses tpm2-tss ESYS and a deterministic owner-hierarchy primary key.
+  It is compiled only when `NODELOCK_TPM=ON` and `tpm2-tss` is found
+  (`NODELOCK_HAVE_TSS2`); otherwise the TPM stubs report “unavailable”.
+
+## Wire formats
+
+All binary containers use a canonical little-endian TLV encoding (u16 tag,
+u16 length, value) with fields written in non-decreasing tag order.
+
+### License
+
+Text key:
+
+```
+NLL1.<base64url(payload)>.<base64url(signature)>
+```
+
+Binary file:
+
+```
+"NLLIC\0\0\1" | u32 payload length | payload | 64-byte Ed25519 signature
+```
+
+The signature covers `"NLLIC-v1"` (including its NUL) followed by the payload.
+Text keys may carry trailing whitespace; binary files are length-exact and are
+never trimmed.
+
+### Node request
+
+```
+NLR1.<base64url(TLV)>
+```
+
+A request carries a version, optional request id and product id, and the node
+binding (salt, composite fingerprint, policy, required parts, per-part hashes,
+VM flag). It is unsigned by design.
+
+### Public key and keypair
+
+```
+NLPUB1.<base64url(TLV)>          # public key only; safe to ship
+NLKEY1.<base64url(TLV)>          # keypair; vendor only
+```
+
+A keypair may be encrypted with Argon2id (password) and
+XChaCha20-Poly1305. Unencrypted key files are written as-is; protect them with
+filesystem permissions.
+
+### Revocation list
+
+```
+NLCRL1.<base64url(payload)>.<base64url(signature)>
+```
+
+The CRL payload holds a key id, issue/expiry times, and revoked license ids.
+The signature covers `"NLCRL-v1"` and the payload. Pass a CRL through
+`nl_verify_options.crl_data` / `crl_len` (or `--crl` in the tools).
+
+## Testing and coverage
+
+The test suite covers the encodings, parsers, key handling, fingerprints,
+license/CRL verification, the store, and platform helpers. It also drives the
+three CLI tools end to end through `tests/cli_e2e.cmake`.
+
+```sh
+ctest --test-dir build --output-on-failure
+```
+
+The runner also accepts a substring filter:
+
+```sh
+./build/nodelock-tests mcdc_round2
+```
+
+### Fault injection
+
+Platform I/O error paths, the clock store, and the TPM call sites are exercised
+through a test-only fault-injection layer. It is compiled into `nodelock` only
+when the build is configured with `-DNODELOCK_FAULT_INJECTION=ON`; production
+builds contain none of these hooks.
+
+The layer can force syscalls (`open`, `read`, `write`, `fstat`, `fsync`,
+`rename`, `unlink`, `mkdir`, `fopen`) to fail or return `EINTR`, override the
+wall clock, replace TPM operations with a deterministic fake backend, and back
+selected paths with in-memory files. The tests live in `tests/test_fault.c`:
+
+```sh
+cmake -S . -B build-fi -DNODELOCK_FAULT_INJECTION=ON
+cmake --build build-fi --config Release
+./build-fi/nodelock-tests fault
+```
+
+Without the option the fault tests compile to no-ops, so the same test binary
+still builds and passes in a normal configuration.
+
+### MC/DC coverage
+
+MC/DC is measured with Clang's source-based instrumentation for `src/` only
+(`tests/` and `third_party/` are excluded). The repeatable helper configures a
+dedicated build, runs the suite with fault injection enabled, merges profiles,
+and prints the summary:
+
+```sh
+CLANG=/usr/lib/llvm-18/bin/clang \
+LLVM_COV=/usr/lib/llvm-18/bin/llvm-cov \
+LLVM_PROFDATA=/usr/lib/llvm-18/bin/llvm-profdata \
+MCDC_MIN=80 \
+./scripts/coverage-clang.sh
+```
+
+`MCDC_MIN` is optional. When set, `scripts/check-mcdc.sh` fails the run if the
+total MC/DC percentage drops below the threshold. The current results, the
+per-file breakdown, and the rationale for every remaining gap are documented in
+[`tests/MCDC.md`](tests/MCDC.md).
+
+### Continuous integration
+
+`.github/workflows/ci.yml` runs:
+
+- **Linux GCC / Monocypher** and **Linux Clang / libsodium** — build, test,
+  and verify `cmake --install` output.
+- **Linux TPM build** — installs `libtss2-dev`, configures with
+  `NODELOCK_TPM=ON`, and asserts the tpm2-tss path was enabled.
+- **Windows MSVC** — builds with the Visual Studio generator, runs the tests,
+  and checks the install tree.
+- **Clang MC/DC coverage** — runs `scripts/coverage-clang.sh` with
+  `MCDC_MIN=80` and uploads the summary and per-decision reports.
+
+All Linux and Windows jobs enable `NODELOCK_FAULT_INJECTION=ON` so the error
+paths are covered in CI as well.
+
+## Documentation
+
+The complete user manual is [`docs/USER_MANUAL.md`](docs/USER_MANUAL.md). It
+covers the licensing model, multi-executable usage patterns, every
+command-line option, the C and C++ integration workflows, wire formats,
+storage and TPM behaviour, status codes, security guidance, and
+troubleshooting.
+
+The same material can be browsed as HTML alongside the API reference. With
+Doxygen installed:
+
+```sh
+cmake -S . -B build -DNODELOCK_BUILD_DOCS=ON
+cmake --build build --target nodelock-docs
+```
+
+The generated site is written to `build/docs/html/index.html`. Doxygen uses
+`README.md` as the main page and includes `docs/USER_MANUAL.md`,
+`tests/MCDC.md`, and the public headers under `include/nodelock`.
+
+## Security notes
+
+- Keep `vendor.key` offline and out of source control. Prefer an encrypted
+  keypair (`--password`).
+- Ship only `vendor.pub` and `nodelock` (never `nodelock_sign`).
+- `NL_VERIFY_FLAG_NO_SIGNATURE` and `NL_VERIFY_FLAG_IGNORE_CLOCK_ROLLBACK`
+  are for inspection and debugging. Never enable them in an enforcement path.
+- A fingerprint is a convenience binding, not a cryptographic identity. Use
+  `strict` where the hardware is stable, and `n-of-m` where it is not.
+- The clock store raises the cost of clock tampering; it is not a substitute
+  for a trusted time source when one is available.
+
+## Repository layout
+
+```
+include/nodelock/     Public C API, node API, signing API, C++ wrapper
+src/core/             TLV, base64, util, keys, fingerprint, license, CRL, store
+src/crypto/           Backend interface plus Monocypher and libsodium backends
+src/platform/         Windows/Linux platform layers and TPM implementations
+src/tools/            nodekey, issue, inspect, and shared CLI helpers
+tests/                Unit suite, MC/DC-focused tests, CLI end-to-end test
+docs/                 User manual and Doxygen configuration
+third_party/          Bundled Monocypher
+scripts/              Developer helpers (coverage)
+```
+
+## Licences
+
+NodeLock itself is released under the MIT licence (see `LICENSE` and the SPDX
+headers in each source file). The bundled Monocypher is dual-licensed under
+2-clause BSD and CC-0; see `third_party/monocypher/LICENCE.md`. libsodium, when
+used, is ISC-licensed.
