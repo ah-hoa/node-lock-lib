@@ -68,6 +68,8 @@ nl_status nl_node_binding_encode(const nl_node_binding *binding,
     }
     nl_tlv_writer_u8(&w, NL_TAG_NODE_IS_VM,
                      (uint8_t)(binding->is_virtual_machine != 0));
+    nl_tlv_writer_u8(&w, NL_TAG_NODE_STRONG_REQ,
+                     (uint8_t)(binding->strong_required != 0));
     if (w.err) {
         return NL_E_BUFFER_TOO_SMALL;
     }
@@ -194,6 +196,12 @@ nl_status nl_node_binding_decode(nl_node_binding *binding,
             }
             binding->is_virtual_machine = val[0] != 0;
             have_vm = 1;
+            break;
+        case NL_TAG_NODE_STRONG_REQ:
+            if (vlen != 1u) {
+                return NL_E_MALFORMED;
+            }
+            binding->strong_required = val[0] != 0;
             break;
         default:
             break;

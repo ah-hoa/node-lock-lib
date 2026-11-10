@@ -248,6 +248,7 @@ nl_status nl_crl_parse(const void *data, size_t len,
         /* No CRL-specific no-signature flag; fall through unless the caller
          * explicitly asked to skip signatures. */
     } else {
+        const nl_key *key = NULL;
         if (opts == NULL) {
             nl_crl_free(crl);
             return NL_E_INVALID_ARGUMENT;
@@ -256,6 +257,14 @@ nl_status nl_crl_parse(const void *data, size_t len,
         if (st != NL_OK) {
             nl_crl_free(crl);
             return st;
+        }
+        /* Reject a swapped/rogue key even when the signature verifies. */
+        if (nl_find_key(opts, crl->kid, &key) == NL_OK) {
+            st = nl_key_check_pinned(opts, key);
+            if (st != NL_OK) {
+                nl_crl_free(crl);
+                return st;
+            }
         }
     }
     *out = crl;

@@ -7,11 +7,13 @@
 
 #include "platform/platform.h"
 #include "platform/fault_inject.h"
+#include "core/nodelock_internal.h"
 
 #include <windows.h>
 #include <bcrypt.h>
 #include <dpapi.h>
 #include <iphlpapi.h>
+#include <intrin.h>
 #include <ipifcons.h>
 #include <time.h>
 
@@ -414,6 +416,93 @@ nl_status nl_platform_unprotect(const char *app_name, const uint8_t *data,
     return NL_E_MALFORMED;
 }
 
+/* Truncate a record name so the combined registry path stays well below the
+ * 255-character limit even for long application names. */
+static int nl_win_anchor_key_open(const char *app_name, HKEY *out_key,
+                                  int for_write) {
+    char path[256];
+    char name[64];
+    int n;
+    size_t i;
+
+    n = snprintf(name, sizeof(name), "%s", app_name);
+    if (n < 0 || (size_t)n >= sizeof(name) || name[0] == '\0') {
+        return 0;
+    }
+    /* Strip any characters that are invalid in a registry key name. */
+    for (i = 0; name[i] != '\0'; ++i) {
+        if (name[i] == '\\') {
+            name[i] = '_';
+        }
+    }
+    n = snprintf(path, sizeof(path), "Software\\NodeLock\\Anchor\\%s", name);
+    if (n < 0 || (size_t)n >= sizeof(path)) {
+        return 0;
+    }
+    {
+        DWORD dispos = 0;
+        REGSAM access = for_write ? KEY_WRITE : KEY_READ;
+        if (RegCreateKeyExA(HKEY_CURRENT_USER, path, 0, NULL, 0, access, NULL,
+                            out_key, &dispos) != ERROR_SUCCESS) {
+            return 0;
+        }
+        if (!for_write) {
+            /* RegCreateKeyExA creates the key on read; that is harmless but
+             * a missing anchor should read as "no value", which it does. */
+        }
+        return 1;
+    }
+}
+
+nl_status nl_platform_anchor_write(const char *app_name,
+                                   const char *record_name, int64_t value) {
+    HKEY key;
+    uint8_t raw[8];
+
+    if (app_name == NULL || record_name == NULL) {
+        return NL_E_INVALID_ARGUMENT;
+    }
+    if (!nl_win_anchor_key_open(app_name, &key, 1)) {
+        return NL_E_IO;
+    }
+    nl_write_i64le(raw, value);
+    if (RegSetValueExA(key, record_name, 0, REG_BINARY, raw, sizeof(raw)) !=
+        ERROR_SUCCESS) {
+        RegCloseKey(key);
+        return NL_E_IO;
+    }
+    RegCloseKey(key);
+    return NL_OK;
+}
+
+nl_status nl_platform_anchor_read(const char *app_name,
+                                  const char *record_name, int64_t *value,
+                                  int *found) {
+    HKEY key;
+    uint8_t raw[8];
+    DWORD size = sizeof(raw);
+    DWORD type = 0;
+
+    if (app_name == NULL || record_name == NULL || value == NULL ||
+        found == NULL) {
+        return NL_E_INVALID_ARGUMENT;
+    }
+    *found = 0;
+    *value = 0;
+    if (!nl_win_anchor_key_open(app_name, &key, 0)) {
+        return NL_OK;
+    }
+    if (RegGetValueA(key, NULL, record_name, RRF_RT_REG_BINARY, &type, raw,
+                     &size) != ERROR_SUCCESS || size != sizeof(raw)) {
+        RegCloseKey(key);
+        return NL_OK;
+    }
+    RegCloseKey(key);
+    *value = nl_read_i64le(raw);
+    *found = 1;
+    return NL_OK;
+}
+
 /* ------------------------------------------------------------------ */
 /* Machine collection                                                 */
 /* ------------------------------------------------------------------ */
@@ -592,6 +681,12 @@ static int nl_win_vm_detected(void) {
     return 0;
 }
 
+int nl_platform_cpu_hypervisor(void) {
+    int regs[4] = {0, 0, 0, 0};
+    __cpuid(regs, 1);
+    return (regs[2] & (1 << 31)) != 0 ? 1 : 0;
+}
+
 static nl_status nl_win_add_part(nl_machine *machine, const char *name,
                                  const char *value, int strong) {
     nl_machine_part *part;
@@ -624,7 +719,10 @@ nl_status nl_platform_collect_parts(nl_machine *machine, uint32_t flags) {
         return NL_E_INVALID_ARGUMENT;
     }
     machine->part_count = 0;
-    machine->is_virtual_machine = nl_win_vm_detected();
+    /* DMI/registry heuristics plus the CPUID hypervisor bit (leaf 1, ECX 31):
+     * deterministic hardware evidence that string spoofing cannot hide. */
+    machine->is_virtual_machine =
+        nl_win_vm_detected() || nl_platform_cpu_hypervisor();
 
     if (nl_win_machine_guid(buf, sizeof(buf))) {
         if (nl_win_add_part(machine, "machine_guid", buf, 1) == NL_OK) {

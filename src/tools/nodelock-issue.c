@@ -52,6 +52,7 @@ static void usage(void) {
         "  --features <a,b,c>   comma-separated feature list\n"
         "  --policy <p>         strict | any | n-of-m (default n-of-m)\n"
         "  --required <n>       matched parts for n-of-m (default 2)\n"
+        "  --strong-required    require one strong component to match\n"
         "  --binary             write the binary NLLIC file instead of text\n"
         "  --out <path>         output path (default: stdout)\n"
         "\n"
@@ -249,13 +250,14 @@ static void print_terms(const nl_issue_terms *terms) {
     }
     fprintf(stderr,
             "[verbose] policy=%s required=%u max_version=%u serial=%u "
-            "grace_days=%u features=%u\n",
+            "grace_days=%u features=%u strong_required=%s\n",
             terms->policy == NL_FP_POLICY_N_OF_M ? "n-of-m"
             : terms->policy == NL_FP_POLICY_ANY  ? "any"
                                                  : "strict",
             (unsigned)terms->required_parts, (unsigned)terms->max_version,
             (unsigned)terms->serial, (unsigned)terms->grace_days,
-            (unsigned)terms->feature_count);
+            (unsigned)terms->feature_count,
+            terms->strong_required ? "yes" : "no");
     for (i = 0; i < terms->feature_count; ++i) {
         fprintf(stderr, "[verbose] feature: %s\n", terms->features[i]);
     }
@@ -283,6 +285,7 @@ static int cmd_issue(int argc, char **argv, nl_cli *cli) {
     uint32_t max_version = 0;
     uint32_t serial = 0;
     uint32_t required = 0;
+    int strong_required = 0;
     nl_fp_policy policy = NL_FP_POLICY_N_OF_M;
     feature_list features;
     nl_keypair keypair;
@@ -380,6 +383,8 @@ static int cmd_issue(int argc, char **argv, nl_cli *cli) {
                 nl_cli_error("--required must be a non-negative integer");
                 return 1;
             }
+        } else if (strcmp(arg, "--strong-required") == 0) {
+            strong_required = 1;
         } else if (nl_cli_is(arg, "--out")) {
             out_path = nl_cli_value(argc, argv, &i, "--out");
         } else {
@@ -492,6 +497,7 @@ static int cmd_issue(int argc, char **argv, nl_cli *cli) {
     terms.feature_count = features.count;
     terms.policy = policy;
     terms.required_parts = required;
+    terms.strong_required = strong_required;
 
     if (cli->verbose && !cli->quiet) {
         nl_issue_terms show = terms;

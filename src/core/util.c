@@ -36,6 +36,9 @@ const char *nl_status_string(nl_status status) {
     case NL_E_FEATURE_DISABLED: return "feature not licensed";
     case NL_E_VERSION_NOT_ALLOWED: return "version not allowed";
     case NL_E_TPM: return "TPM error";
+    case NL_E_PRODUCT_MISMATCH: return "product mismatch";
+    case NL_E_KEY_MISMATCH: return "signing key does not match the pinned key";
+    case NL_E_CRL_ROLLBACK: return "older CRL than the recorded one";
     default: return "unknown error";
     }
 }

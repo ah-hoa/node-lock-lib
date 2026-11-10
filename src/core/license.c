@@ -13,6 +13,31 @@
 static const uint8_t nl_license_magic[8] = {'N', 'L', 'L', 'I', 'C',
                                             0,   0,   1};
 
+/* ------------------------------------------------------------------ */
+/* Verification option validation                                     */
+/* ------------------------------------------------------------------ */
+
+nl_status nl_opts_check(const nl_verify_options *opts) {
+    if (opts == NULL) {
+        return NL_OK;
+    }
+    /* Every entry point validates the size so callers cannot silently pass
+     * a struct from a different library version (ABI drift guard). */
+    if (opts->struct_size != (uint32_t)sizeof(nl_verify_options)) {
+        return NL_E_INVALID_ARGUMENT;
+    }
+    if (opts->clock_skew_seconds < 0 || opts->clock_rollback_tolerance < 0) {
+        return NL_E_INVALID_ARGUMENT;
+    }
+    if ((opts->flags & ~NL_VERIFY_FLAGS_KNOWN) != 0u) {
+        return NL_E_INVALID_ARGUMENT;
+    }
+    if ((opts->crl_data == NULL) != (opts->crl_len == 0)) {
+        return NL_E_INVALID_ARGUMENT;
+    }
+    return NL_OK;
+}
+
 static nl_status nl_binary_split(const uint8_t *data, size_t len,
                                  const uint8_t **payload,
                                  size_t *payload_len,
@@ -309,6 +334,8 @@ nl_status nl_license_fill_info(nl_license *license) {
         license->node.policy == NL_FP_POLICY_STRICT
             ? (uint32_t)license->node.part_count
             : license->node.required_parts;
+    license->info.strong_required = license->node.strong_required != 0;
+    license->info.matched_strong = 0;
     memcpy(license->info.fingerprint, license->node.fingerprint,
            NL_HASH_BYTES);
     return NL_OK;
@@ -338,6 +365,10 @@ nl_status nl_license_parse_blob(const void *data, size_t len,
 
     if (data == NULL || out == NULL || len == 0) {
         return NL_E_INVALID_ARGUMENT;
+    }
+    st = nl_opts_check(opts);
+    if (st != NL_OK) {
+        return st;
     }
     *out = NULL;
     is_text = len >= strlen(NL_PREFIX_LICENSE) + 1u &&
@@ -392,6 +423,12 @@ nl_status nl_license_parse_blob(const void *data, size_t len,
             return NL_E_INVALID_ARGUMENT;
         }
         st = nl_find_key(opts, license->info.key_id, &key);
+        if (st != NL_OK) {
+            nl_license_wipe(license);
+            return st;
+        }
+        /* Reject a swapped/rogue key even when it is internally consistent. */
+        st = nl_key_check_pinned(opts, key);
         if (st != NL_OK) {
             nl_license_wipe(license);
             return st;
@@ -470,6 +507,7 @@ nl_status nl_license_check(const nl_license *license,
     int64_t skew = 0;
     int64_t grace;
     uint32_t matched = 0;
+    uint32_t matched_strong = 0;
     int composite = 0;
     nl_license_info local;
 
@@ -479,8 +517,18 @@ nl_status nl_license_check(const nl_license *license,
     if (now_unix < 0) {
         return NL_E_INVALID_ARGUMENT;
     }
+    {
+        nl_status vst = nl_opts_check(opts);
+        if (vst != NL_OK) {
+            return vst;
+        }
+    }
     if (opts != NULL && opts->clock_skew_seconds > 0) {
         skew = opts->clock_skew_seconds;
+    }
+    if (opts != NULL && opts->expected_product_id != NULL &&
+        strcmp(license->info.product_id, opts->expected_product_id) != 0) {
+        return NL_E_PRODUCT_MISMATCH;
     }
     if (license->info.not_before > 0 &&
         now_unix + skew < license->info.not_before) {
@@ -515,17 +563,25 @@ nl_status nl_license_check(const nl_license *license,
         }
     }
 
-    if (!nl_fp_match(license, machine, &matched, &composite)) {
+    if (!nl_fp_match(license, machine, &matched, &composite,
+                     &matched_strong)) {
         return NL_E_NODE_MISMATCH;
     }
-    if (!(opts != NULL && (opts->flags & NL_VERIFY_FLAG_ALLOW_VM_CHANGE) != 0u) &&
-        !license->node.is_virtual_machine && machine->is_virtual_machine) {
-        return NL_E_NODE_MISMATCH;
+    if (opts != NULL &&
+        (opts->flags & NL_VERIFY_FLAG_ALLOW_VM_CHANGE) == 0u) {
+        /* Exact VM direction: the machine must stay in the same state the
+         * vendor observed at issuance. Moving in either direction requires
+         * an explicit opt-in. */
+        if (license->node.is_virtual_machine !=
+            (machine->is_virtual_machine != 0)) {
+            return NL_E_NODE_MISMATCH;
+        }
     }
 
     memcpy(&local, &license->info, sizeof(local));
     local.node_matched = 1;
     local.matched_parts = matched;
+    local.matched_strong = matched_strong;
     local.signature_verified = license->info.signature_verified;
     if (out_info != NULL) {
         *out_info = local;
@@ -563,10 +619,16 @@ nl_status nl_check(const char *license_input,
     nl_clock_result clock;
     int64_t effective_now;
     int clock_rollback = 0;
+    int clock_tampered = 0;
     nl_status st;
+    const char *store_app;
 
     if (license_input == NULL) {
         return NL_E_INVALID_ARGUMENT;
+    }
+    st = nl_opts_check(opts);
+    if (st != NL_OK) {
+        return st;
     }
     if (strncmp(license_input, NL_PREFIX_LICENSE ".",
                 strlen(NL_PREFIX_LICENSE) + 1u) == 0) {
@@ -599,26 +661,87 @@ nl_status nl_check(const char *license_input,
     effective_now = now_unix;
     info.clock_rollback_detected = 0;
     info.store_available = 0;
-    if (nl_store_open(&store, info.product_id) == NL_OK) {
+    /* Key the store by the expected product when the caller pinned one; a
+     * rogue license must not redirect reads/writes into another product's
+     * rollback store. */
+    store_app = info.product_id;
+    if (opts != NULL && opts->expected_product_id != NULL) {
+        if (strcmp(info.product_id, opts->expected_product_id) != 0) {
+            nl_machine_release(&machine);
+            nl_license_free(license);
+            return NL_E_PRODUCT_MISMATCH;
+        }
+        store_app = opts->expected_product_id;
+    }
+    if (nl_store_open(&store, store_app) == NL_OK) {
         int64_t last_seen = 0;
         info.store_available = 1;
-        if (nl_store_clock_read(store, info.license_id, &last_seen) == NL_OK) {
+        st = nl_store_clock_read_ex(store, info.license_id, &last_seen,
+                                    &clock_tampered);
+        if (st == NL_OK) {
             nl_clock_apply(now_unix, last_seen,
                            opts != NULL ? opts->clock_rollback_tolerance : 0,
                            &clock);
             effective_now = clock.effective_now;
             info.clock_rollback_detected = clock.rolled_back;
             clock_rollback = clock.rolled_back;
-            if (clock.rolled_back && opts != NULL &&
-                (opts->flags & NL_VERIFY_FLAG_IGNORE_CLOCK_ROLLBACK) == 0u &&
-                (opts->flags & NL_VERIFY_FLAG_STRICT_CLOCK) != 0u) {
+            if ((clock.rolled_back || clock_tampered) &&
+                (opts == NULL ||
+                 (opts->flags & NL_VERIFY_FLAG_IGNORE_CLOCK_ROLLBACK) == 0u)) {
+                nl_status fail = clock_tampered ? NL_E_TAMPERED
+                                                : NL_E_CLOCK_ROLLBACK;
                 nl_store_close(store);
                 nl_machine_release(&machine);
                 nl_license_free(license);
-                return NL_E_CLOCK_ROLLBACK;
+                return fail;
             }
+        } else if (st != NL_E_NOT_FOUND) {
+            /* A record we cannot read is either damaged or from another
+             * license; only a clean "no record yet" is acceptable. */
+            nl_store_close(store);
+            nl_machine_release(&machine);
+            nl_license_free(license);
+            return st == NL_E_MALFORMED ? NL_E_TAMPERED : st;
         }
     }
+
+    /* CRL freshness: pin the newest issued_at we have accepted so a rolled
+     * back (older, previously valid) or replayed CRL is rejected. */
+    if (opts != NULL && opts->crl_data != NULL && opts->crl_len != 0 &&
+        store != NULL) {
+        nl_crl *crl = NULL;
+        int64_t pin = 0;
+        int have_pin = 0;
+        st = nl_crl_parse(opts->crl_data, opts->crl_len, opts, &crl);
+        if (st != NL_OK) {
+            nl_store_close(store);
+            nl_machine_release(&machine);
+            nl_license_free(license);
+            return st;
+        }
+        st = nl_store_crl_pin_read(store, &pin, &have_pin);
+        if (st == NL_OK || st == NL_E_NOT_FOUND) {
+            if (have_pin && crl->issued_at < pin) {
+                nl_crl_free(crl);
+                nl_store_close(store);
+                nl_machine_release(&machine);
+                nl_license_free(license);
+                return NL_E_CRL_ROLLBACK;
+            }
+            if (!have_pin || crl->issued_at > pin) {
+                st = nl_store_crl_pin_write(store, crl->issued_at);
+                if (st != NL_OK) {
+                    nl_crl_free(crl);
+                    nl_store_close(store);
+                    nl_machine_release(&machine);
+                    nl_license_free(license);
+                    return st;
+                }
+            }
+        }
+        nl_crl_free(crl);
+    }
+
     st = nl_license_check(license, &machine, effective_now, opts, &info);
     /* nl_license_check rewrites out_info from the parsed license, so restore
      * the store/clock status gathered above. */
@@ -627,7 +750,12 @@ nl_status nl_check(const char *license_input,
         info.clock_rollback_detected = clock_rollback;
     }
     if (st == NL_OK && store != NULL) {
-        (void)nl_store_clock_write(store, info.license_id, effective_now);
+        /* Fail closed: a high-water mark we cannot persist lets a later
+         * rollback go unnoticed. */
+        st = nl_store_clock_write(store, info.license_id, effective_now);
+        if (st != NL_OK) {
+            st = NL_E_IO;
+        }
     }
     if (out_info != NULL) {
         *out_info = info;

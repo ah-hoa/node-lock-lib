@@ -71,6 +71,10 @@ typedef struct nl_issue_terms {
     size_t feature_count;    /**< Number of entries in @c features. */
     nl_fp_policy policy;     /**< NL_FP_POLICY_N_OF_M is recommended. */
     uint32_t required_parts; /**< 0: 2 for N_OF_M, ignored otherwise. */
+    int strong_required;     /**< Non-zero: verification additionally requires
+                                  one strong component to match. The node
+                                  request must then contain at least one
+                                  strong component. */
 } nl_issue_terms;
 
 /** @brief Issue a binary @c NLLIC license.

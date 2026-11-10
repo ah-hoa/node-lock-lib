@@ -37,6 +37,23 @@ nl_status nl_platform_unprotect(const char *app_name,
                                 const uint8_t *data, size_t len,
                                 uint8_t **out, size_t *out_len);
 
+/* Redundant monotonic anchor record kept *outside* the app directory so that
+ * deleting the store does not reset the clock/CRL high-water marks.
+ * Windows: HKCU\Software\NodeLock\Anchor\<app>, value <record>.
+ * Linux:   $XDG_CONFIG_HOME/nodelock/<app>/anchor (fallback ~/.config),
+ *          one "<record> <value>" line per record. */
+nl_status nl_platform_anchor_write(const char *app_name,
+                                   const char *record_name, int64_t value);
+/* Returns NL_OK when a value exists (found=1). found=0 with NL_OK means the
+ * record does not exist (the anchor is populated on first write only). */
+nl_status nl_platform_anchor_read(const char *app_name,
+                                  const char *record_name, int64_t *value,
+                                  int *found);
+
+/* Hardware (CPUID leaf 1, ECX bit 31) hypervisor-detection helper.
+ * Returns 1 when the CPU advertises a hypervisor, 0 otherwise. */
+int nl_platform_cpu_hypervisor(void);
+
 /* Fills machine->parts and sets is_virtual_machine/tpm_available. */
 nl_status nl_platform_collect_parts(nl_machine *machine, uint32_t flags);
 

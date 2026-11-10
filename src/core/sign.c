@@ -365,6 +365,23 @@ static nl_status nl_validate_terms(const nl_issue_terms *terms,
         terms->required_parts > request->part_count) {
         return NL_E_INVALID_ARGUMENT;
     }
+    if (terms->strong_required) {
+        /* The vendor demands a strong component; the node request must
+         * actually contain one, otherwise the license can never verify. */
+        {
+            size_t j;
+            int have_strong = 0;
+            for (j = 0; j < request->part_count; ++j) {
+                if (request->parts[j].strong) {
+                    have_strong = 1;
+                    break;
+                }
+            }
+            if (!have_strong) {
+                return NL_E_INVALID_ARGUMENT;
+            }
+        }
+    }
     if (terms->issued_at < 0 || terms->not_before < 0 ||
         terms->expires_at < 0) {
         return NL_E_INVALID_ARGUMENT;
@@ -426,6 +443,7 @@ static nl_status nl_build_license_payload(const nl_keypair *keypair,
         required = (uint32_t)request->part_count;
     }
     binding.required_parts = required;
+    binding.strong_required = terms->strong_required != 0;
 
     st = nl_node_binding_encode(&binding, node_buf, sizeof(node_buf),
                                 &node_len);

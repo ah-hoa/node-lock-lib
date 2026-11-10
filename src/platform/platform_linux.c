@@ -11,9 +11,11 @@
 
 #include "platform/platform.h"
 #include "platform/fault_inject.h"
+#include "core/nodelock_internal.h"
 
 #include <errno.h>
 #include <fcntl.h>
+#include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -22,6 +24,10 @@
 #include <sys/types.h>
 #include <time.h>
 #include <unistd.h>
+
+#if (defined(__x86_64__) || defined(__i386__)) && !defined(NODELOCK_NO_CPUID)
+#define NL_LINUX_HAVE_CPUID 1
+#endif
 
 #ifndef O_CLOEXEC
 #define O_CLOEXEC 0
@@ -461,6 +467,220 @@ nl_status nl_platform_unprotect(const char *app_name, const uint8_t *data,
 }
 
 /* ------------------------------------------------------------------ */
+/* Monotonic anchor (outside the app dir)                             */
+/* ------------------------------------------------------------------ */
+
+/* One "<record> <value>" line per record in
+ * $XDG_CONFIG_HOME/nodelock/<app>/anchor (fallback ~/.config).  The file is
+ * rewritten atomically on every update; values only ever increase. */
+static int nl_linux_anchor_path(const char *app_name, char *out, size_t cap) {
+    const char *base = getenv("XDG_CONFIG_HOME");
+    char root[1024];
+    int n;
+
+    if (base == NULL || base[0] == '\0') {
+        const char *home = getenv("HOME");
+        if (home == NULL || home[0] == '\0') {
+            return 0;
+        }
+        n = snprintf(root, sizeof(root), "%s/.config", home);
+    } else {
+        n = snprintf(root, sizeof(root), "%s", base);
+    }
+    if (n < 0 || (size_t)n >= sizeof(root)) {
+        return 0;
+    }
+    n = snprintf(out, cap, "%s/nodelock/%s/anchor", root, app_name);
+    return n > 0 && (size_t)n < cap;
+}
+
+/* Reads the whole anchor file into a heap buffer (NUL-terminated). */
+static nl_status nl_linux_anchor_slurp(const char *path, char **out,
+                                       size_t *out_len) {
+    uint8_t *raw = NULL;
+    size_t len = 0;
+    char *text;
+    nl_status st;
+
+    *out = NULL;
+    st = nl_platform_read_file(path, &raw, &len);
+    if (st != NL_OK) {
+        return st;
+    }
+    text = (char *)malloc(len + 1u);
+    if (text == NULL) {
+        nl_free(raw);
+        return NL_E_NO_MEMORY;
+    }
+    if (len != 0) {
+        memcpy(text, raw, len);
+    }
+    text[len] = '\0';
+    nl_free(raw);
+    *out = text;
+    *out_len = len;
+    return NL_OK;
+}
+
+nl_status nl_platform_anchor_read(const char *app_name,
+                                  const char *record_name, int64_t *value,
+                                  int *found) {
+    char path[1100];
+    char *text = NULL;
+    size_t len = 0;
+    nl_status st;
+    char *line;
+
+    if (app_name == NULL || record_name == NULL || value == NULL ||
+        found == NULL) {
+        return NL_E_INVALID_ARGUMENT;
+    }
+    *found = 0;
+    *value = 0;
+    if (!nl_linux_anchor_path(app_name, path, sizeof(path))) {
+        return NL_OK;
+    }
+    st = nl_linux_anchor_slurp(path, &text, &len);
+    if (st == NL_E_NOT_FOUND) {
+        return NL_OK;
+    }
+    if (st != NL_OK) {
+        return st;
+    }
+    line = text;
+    while (line != NULL && *line != '\0') {
+        char *end = strchr(line, '\n');
+        char *space = strchr(line, ' ');
+        size_t name_len;
+        if (end != NULL) {
+            *end = '\0';
+        }
+        name_len = space != NULL ? (size_t)(space - line) : strlen(line);
+        if (space != NULL && name_len == strlen(record_name) &&
+            memcmp(line, record_name, name_len) == 0) {
+            char *value_text = space + 1;
+            if (nl_parse_i64(value_text, value) == NL_OK) {
+                *found = 1;
+            }
+            break;
+        }
+        line = end != NULL ? end + 1 : NULL;
+    }
+    nl_secure_zero(text, len + 1u);
+    nl_free(text);
+    return NL_OK;
+}
+
+nl_status nl_platform_anchor_write(const char *app_name,
+                                   const char *record_name, int64_t value) {
+    char path[1100];
+    char *text = NULL;
+    size_t len = 0;
+    char *out;
+    size_t out_cap;
+    size_t out_len = 0;
+    char *line;
+    int replaced = 0;
+    nl_status st;
+
+    if (app_name == NULL || record_name == NULL) {
+        return NL_E_INVALID_ARGUMENT;
+    }
+    if (!nl_linux_anchor_path(app_name, path, sizeof(path))) {
+        return NL_E_BUFFER_TOO_SMALL;
+    }
+    /* The path ends with ".../<app>/anchor"; create the directory if needed. */
+    {
+        char app_dir[1100];
+        char *cut = strrchr(path, '/');
+        if (cut == NULL || (size_t)(cut - path) + 1u >= sizeof(app_dir)) {
+            return NL_E_BUFFER_TOO_SMALL;
+        }
+        memcpy(app_dir, path, (size_t)(cut - path));
+        app_dir[cut - path] = '\0';
+        if (!nl_linux_mkdir_p(app_dir)) {
+            return NL_E_IO;
+        }
+    }
+
+    st = nl_linux_anchor_slurp(path, &text, &len);
+    if (st == NL_E_NOT_FOUND) {
+        text = NULL;
+        len = 0;
+    } else if (st != NL_OK) {
+        return st;
+    }
+
+    out_cap = (text != NULL ? len : 0) + strlen(record_name) + 32u;
+    out = (char *)malloc(out_cap == 0 ? 1u : out_cap);
+    if (out == NULL) {
+        if (text != NULL) {
+            nl_secure_zero(text, len + 1u);
+            nl_free(text);
+        }
+        return NL_E_NO_MEMORY;
+    }
+    out[0] = '\0';
+    line = text;
+    while (line != NULL && *line != '\0') {
+        char *end = strchr(line, '\n');
+        char *space = strchr(line, ' ');
+        size_t name_len;
+        if (end != NULL) {
+            *end = '\0';
+        }
+        name_len = space != NULL ? (size_t)(space - line) : strlen(line);
+        if (space != NULL && name_len == strlen(record_name) &&
+            memcmp(line, record_name, name_len) == 0) {
+            int n = snprintf(out + out_len, out_cap - out_len, "%s %" PRId64 "\n",
+                             record_name, value);
+            if (n < 0 || (size_t)n >= out_cap - out_len) {
+                nl_secure_zero(out, out_cap);
+                nl_free(out);
+                if (text != NULL) {
+                    nl_secure_zero(text, len + 1u);
+                    nl_free(text);
+                }
+                return NL_E_BUFFER_TOO_SMALL;
+            }
+            out_len += (size_t)n;
+            replaced = 1;
+        } else {
+            int n = snprintf(out + out_len, out_cap - out_len, "%s\n", line);
+            if (n < 0 || (size_t)n >= out_cap - out_len) {
+                nl_secure_zero(out, out_cap);
+                nl_free(out);
+                if (text != NULL) {
+                    nl_secure_zero(text, len + 1u);
+                    nl_free(text);
+                }
+                return NL_E_BUFFER_TOO_SMALL;
+            }
+            out_len += (size_t)n;
+        }
+        line = end != NULL ? end + 1 : NULL;
+    }
+    if (text != NULL) {
+        nl_secure_zero(text, len + 1u);
+        nl_free(text);
+    }
+    if (!replaced) {
+        int n = snprintf(out + out_len, out_cap - out_len, "%s %" PRId64 "\n",
+                         record_name, value);
+        if (n < 0 || (size_t)n >= out_cap - out_len) {
+            nl_secure_zero(out, out_cap);
+            nl_free(out);
+            return NL_E_BUFFER_TOO_SMALL;
+        }
+        out_len += (size_t)n;
+    }
+    st = nl_platform_write_file(path, (const uint8_t *)out, out_len);
+    nl_secure_zero(out, out_cap);
+    nl_free(out);
+    return st;
+}
+
+/* ------------------------------------------------------------------ */
 /* Machine collection                                                 */
 /* ------------------------------------------------------------------ */
 
@@ -595,6 +815,29 @@ static int nl_linux_vm_detected(void) {
     return 0;
 }
 
+int nl_platform_cpu_hypervisor(void) {
+#ifdef NL_LINUX_HAVE_CPUID
+    uint32_t a, b, c, d;
+#if defined(__x86_64__)
+    __asm__ __volatile__("cpuid"
+                         : "=a"(a), "=b"(b), "=c"(c), "=d"(d)
+                         : "a"(1u), "c"(0u));
+#else
+    /* 32-bit x86: ebx is PIC-clobbered, so save/restore it around cpuid. */
+    __asm__ __volatile__("pushl %%ebx\n\t"
+                         "cpuid\n\t"
+                         "popl %%ebx"
+                         : "=a"(a), "=c"(c), "=d"(d)
+                         : "a"(1u), "c"(0u)
+                         : "memory");
+#endif
+    (void)b;
+    return (int)((c >> 31) & 1u);
+#else
+    return 0;
+#endif
+}
+
 static nl_status nl_linux_add_part(nl_machine *machine, const char *name,
                                    const char *value, int strong) {
     nl_machine_part *part;
@@ -627,7 +870,10 @@ nl_status nl_platform_collect_parts(nl_machine *machine, uint32_t flags) {
         return NL_E_INVALID_ARGUMENT;
     }
     machine->part_count = 0;
-    machine->is_virtual_machine = nl_linux_vm_detected();
+    /* DMI/cpuinfo heuristics plus the CPUID hypervisor bit (leaf 1, ECX 31):
+     * deterministic hardware evidence that string spoofing cannot hide. */
+    machine->is_virtual_machine =
+        nl_linux_vm_detected() || nl_platform_cpu_hypervisor();
 
     if (nl_linux_read_small("/etc/machine-id", buf, sizeof(buf))) {
         if (nl_linux_add_part(machine, "machine_id", buf, 1) == NL_OK) {

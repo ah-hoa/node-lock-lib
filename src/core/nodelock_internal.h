@@ -32,6 +32,10 @@ extern "C" {
 #define NL_DOMAIN_CRL "NLCRL-v1"
 #define NL_DOMAIN_KEY "NLKEY-v1"
 
+/* Domain separation for the pinned-key fingerprint.  One byte longer than
+ * the license/CRL domains; keep it distinct from the signing domains. */
+#define NL_DOMAIN_KEY_PIN "NLKEYPIN-v1"
+
 /* ------------------------------------------------------------------ */
 /* TLV tags                                                           */
 /* ------------------------------------------------------------------ */
@@ -55,6 +59,7 @@ extern "C" {
 #define NL_TAG_NODE_REQUIRED 0x0104u
 #define NL_TAG_NODE_PART 0x0105u
 #define NL_TAG_NODE_IS_VM 0x0106u
+#define NL_TAG_NODE_STRONG_REQ 0x0107u
 
 #define NL_TAG_PART_NAME 0x0201u
 #define NL_TAG_PART_HASH 0x0202u
@@ -147,6 +152,7 @@ typedef struct nl_node_binding {
     nl_fp_policy policy;
     uint32_t required_parts;
     int is_virtual_machine;
+    int strong_required;
     nl_license_part parts[NL_MAX_MACHINE_PARTS];
     size_t part_count;
 } nl_node_binding;
@@ -188,6 +194,17 @@ nl_status nl_hex_decode(const char *hex, uint8_t *out, size_t cap,
 
 nl_status nl_find_key(const nl_verify_options *opts, uint16_t kid,
                       const nl_key **out);
+/* Validates struct_size, tolerance signs, and the known-flag mask.
+ * Returns NL_OK or NL_E_INVALID_ARGUMENT. */
+/* Every NL_VERIFY_FLAG_* bit the current API version knows about. Bits
+ * outside this mask are rejected by nl_opts_check(). */
+#define NL_VERIFY_FLAGS_KNOWN                                                \
+    (NL_VERIFY_FLAG_NO_SIGNATURE | NL_VERIFY_FLAG_IGNORE_CLOCK_ROLLBACK |    \
+     NL_VERIFY_FLAG_ALLOW_VM_CHANGE | NL_VERIFY_FLAG_STRICT_CLOCK)
+
+nl_status nl_opts_check(const nl_verify_options *opts);
+/* When opts->expected_key_hash is set, requires @p key to match it. */
+nl_status nl_key_check_pinned(const nl_verify_options *opts, const nl_key *key);
 nl_status nl_license_parse_payload(nl_license *license,
                                    const uint8_t *payload, size_t len);
 nl_status nl_license_check_fields(const nl_license *license);
@@ -198,7 +215,8 @@ nl_status nl_license_parse_blob(const void *data, size_t len,
                                 nl_license **out);
 
 int nl_fp_match(const nl_license *license, const nl_machine *machine,
-                uint32_t *matched_out, int *composite_out);
+                uint32_t *matched_out, int *composite_out,
+                uint32_t *matched_strong_out);
 
 /* Compose a fingerprint from already-computed part hashes. */
 nl_status nl_fingerprint_from_hashes(const uint8_t salt[NL_SALT_BYTES],
@@ -213,6 +231,13 @@ typedef struct nl_clock_result {
 } nl_clock_result;
 void nl_clock_apply(int64_t now, int64_t last_seen, int64_t tolerance,
                     nl_clock_result *out);
+
+/* CRL freshness anchoring (used by nl_check).  The newest issued_at value
+ * observed is kept in the protected store and mirrored in the platform
+ * anchor; a CRL older than that is rejected with NL_E_CRL_ROLLBACK. */
+nl_status nl_store_crl_pin_read(nl_store *store, int64_t *issued_at,
+                                int *found);
+nl_status nl_store_crl_pin_write(nl_store *store, int64_t issued_at);
 
 nl_status nl_node_request_parse_payload(nl_node_request *req,
                                         const uint8_t *payload, size_t len);

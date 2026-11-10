@@ -118,6 +118,69 @@ nl_status nl_key_from_text(nl_key *out, const char *text) {
     return NL_OK;
 }
 
+nl_status nl_key_fingerprint(const uint8_t public_key[NL_PUBLIC_KEY_BYTES],
+                             uint8_t out[NL_HASH_BYTES]) {
+    size_t domain_len = sizeof(NL_DOMAIN_KEY_PIN);
+    uint8_t buf[sizeof(NL_DOMAIN_KEY_PIN) + NL_PUBLIC_KEY_BYTES];
+
+    if (public_key == NULL || out == NULL) {
+        return NL_E_INVALID_ARGUMENT;
+    }
+    memcpy(buf, NL_DOMAIN_KEY_PIN, domain_len);
+    memcpy(buf + domain_len, public_key, NL_PUBLIC_KEY_BYTES);
+    nl_crypto_hash(out, buf, sizeof(buf));
+    return NL_OK;
+}
+
+nl_status nl_key_check_pinned(const nl_verify_options *opts,
+                              const nl_key *key) {
+    uint8_t fp[NL_HASH_BYTES];
+    nl_status st;
+
+    if (opts == NULL || opts->expected_key_hash == NULL) {
+        return NL_OK;
+    }
+    if (key == NULL) {
+        return NL_E_INVALID_ARGUMENT;
+    }
+    st = nl_key_fingerprint(key->public_key, fp);
+    if (st != NL_OK) {
+        return st;
+    }
+    if (!nl_crypto_equal(fp, opts->expected_key_hash, NL_HASH_BYTES)) {
+        return NL_E_KEY_MISMATCH;
+    }
+    return NL_OK;
+}
+
+nl_status nl_public_key_load_pinned(nl_key *key, const char *path,
+                                    const uint8_t expected_hash[NL_HASH_BYTES]) {
+    uint8_t fp[NL_HASH_BYTES];
+    nl_status st;
+
+    if (key == NULL || path == NULL) {
+        return NL_E_INVALID_ARGUMENT;
+    }
+    st = nl_public_key_load(key, path);
+    if (st != NL_OK) {
+        return st;
+    }
+    if (expected_hash == NULL) {
+        return NL_OK;
+    }
+    st = nl_key_fingerprint(key->public_key, fp);
+    if (st != NL_OK) {
+        nl_secure_zero(key, sizeof(*key));
+        return st;
+    }
+    if (!nl_crypto_equal(fp, expected_hash, NL_HASH_BYTES)) {
+        /* Overwrite whatever was loaded before the caller can use it. */
+        nl_secure_zero(key, sizeof(*key));
+        return NL_E_KEY_MISMATCH;
+    }
+    return NL_OK;
+}
+
 nl_status nl_public_key_save(const nl_key *key, const char *path) {
     char text[NL_MAX_TEXT_BYTES];
     size_t len = 0;

@@ -22,6 +22,12 @@ static void usage(void) {
         "\n"
         "Options:\n"
         "  --key <file|text>      vendor public key (repeatable)\n"
+        "  --pin <hash>           pinned public key fingerprint (64 hex,\n"
+        "                         computed with --pin-gen); rejects licenses\n"
+        "                         signed by any other key\n"
+        "  --pin-gen              print the pinned fingerprint of each --key\n"
+        "                         and exit\n"
+        "  --product <id>         require this exact product id\n"
         "  --no-signature         parse without checking the signature\n"
         "  --check                also match against this machine\n"
         "  --now <date|unix>      evaluation time (default: now)\n"
@@ -119,8 +125,13 @@ int main(int argc, char **argv) {
     const char *input = NULL;
     const char *crl_path = NULL;
     const char *now_text = NULL;
+    const char *product = NULL;
     int no_signature = 0;
     int do_check = 0;
+    int pin_gen = 0;
+    int pin_buffer_used = 0;
+    uint8_t pin_hash_bytes[NL_HASH_BYTES];
+    const uint8_t *pin_hash = NULL;
     uint32_t flags = 0;
     int64_t now = 0;
     uint8_t *crl_data = NULL;
@@ -130,6 +141,8 @@ int main(int argc, char **argv) {
     nl_license_info info;
     nl_status st;
     int i;
+
+    memset(pin_hash_bytes, 0, sizeof(pin_hash_bytes));
 
     memset(keys, 0, sizeof(keys));
     for (i = 1; i < argc; ++i) {
@@ -164,6 +177,30 @@ int main(int argc, char **argv) {
                 return 1;
             }
             key_count++;
+        } else if (nl_cli_is(arg, "--pin")) {
+            size_t n = 0;
+            const char *v = nl_cli_value(argc, argv, &i, "--pin");
+            if (v == NULL) {
+                return 1;
+            }
+            if (pin_hash != NULL) {
+                nl_cli_error("--pin may only be given once");
+                return 1;
+            }
+            pin_buffer_used = 1;
+            if (nl_hex_decode(v, pin_hash_bytes, NL_HASH_BYTES, &n) != NL_OK ||
+                n != NL_HASH_BYTES) {
+                nl_cli_error("--pin must be 64 hex characters");
+                return 1;
+            }
+            pin_hash = pin_hash_bytes;
+        } else if (strcmp(arg, "--pin-gen") == 0) {
+            pin_gen = 1;
+        } else if (nl_cli_is(arg, "--product")) {
+            product = nl_cli_value(argc, argv, &i, "--product");
+            if (product == NULL) {
+                return 1;
+            }
         } else if (nl_cli_is(arg, "--crl")) {
             crl_path = nl_cli_value(argc, argv, &i, "--crl");
             if (crl_path == NULL) {
@@ -192,10 +229,34 @@ int main(int argc, char **argv) {
             return 1;
         }
     }
-    if (input == NULL) {
+    if (input == NULL && !pin_gen) {
         nl_cli_error("missing license text or file path");
         usage();
         return 1;
+    }
+    if (pin_gen) {
+        size_t k;
+        char hex[NL_HASH_BYTES * 2u + 1u];
+        size_t hex_len = 0;
+        if (key_count == 0) {
+            nl_cli_error("--pin-gen requires --key");
+            return 1;
+        }
+        for (k = 0; k < key_count; ++k) {
+            uint8_t fp[NL_HASH_BYTES];
+            st = nl_key_fingerprint(keys[k].public_key, fp);
+            if (st != NL_OK) {
+                nl_cli_print_status("key fingerprint", st);
+                return 2;
+            }
+            if (nl_hex_encode(fp, NL_HASH_BYTES, hex, sizeof(hex),
+                              &hex_len) != NL_OK) {
+                nl_cli_error("could not encode the key fingerprint");
+                return 2;
+            }
+            printf("kid %u pin %s\n", (unsigned)keys[k].kid, hex);
+        }
+        return 0;
     }
     if (!no_signature && key_count == 0) {
         nl_cli_error("no --key supplied; use --no-signature to skip");
@@ -242,6 +303,8 @@ int main(int argc, char **argv) {
     opts.crl_data = crl_data;
     opts.crl_len = crl_len;
     opts.flags = flags;
+    opts.expected_product_id = product;
+    opts.expected_key_hash = pin_hash;
     if (no_signature) {
         opts.flags |= NL_VERIFY_FLAG_NO_SIGNATURE;
     }

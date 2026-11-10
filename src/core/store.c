@@ -23,6 +23,7 @@ struct nl_store {
     char dir[1024];
     char license_path[1100];
     char clock_path[1100];
+    char crl_path[1100];
 };
 
 static nl_status nl_join_path(char *dst, size_t cap, const char *dir,
@@ -78,6 +79,12 @@ nl_status nl_store_open(nl_store **out, const char *app_name) {
     }
     st = nl_join_path(store->clock_path, sizeof(store->clock_path), store->dir,
                       "clock.bin");
+    if (st != NL_OK) {
+        free(store);
+        return st;
+    }
+    st = nl_join_path(store->crl_path, sizeof(store->crl_path), store->dir,
+                      "crl.bin");
     if (st != NL_OK) {
         free(store);
         return st;
@@ -175,8 +182,8 @@ static nl_status nl_clock_decode(const uint8_t *buf, size_t len,
     return NL_OK;
 }
 
-nl_status nl_store_clock_read(nl_store *store, const char *license_id,
-                              int64_t *last_seen) {
+static nl_status nl_clock_read_primary(nl_store *store, const char *license_id,
+                                       int64_t *last_seen, int *have_primary) {
     uint8_t *file = NULL;
     size_t file_len = 0;
     uint8_t *plain = NULL;
@@ -184,12 +191,11 @@ nl_status nl_store_clock_read(nl_store *store, const char *license_id,
     nl_status st;
     size_t protected_len;
 
-    if (store == NULL || license_id == NULL || last_seen == NULL) {
-        return NL_E_INVALID_ARGUMENT;
-    }
+    *have_primary = 0;
     *last_seen = 0;
     st = nl_platform_read_file(store->clock_path, &file, &file_len);
     if (st != NL_OK) {
+        /* Distinguish "no record yet" from I/O errors. */
         return st;
     }
     if (file_len < 8u || memcmp(file, NL_PROTECT_MAGIC, 4u) != 0) {
@@ -210,7 +216,74 @@ nl_status nl_store_clock_read(nl_store *store, const char *license_id,
     st = nl_clock_decode(plain, plain_len, license_id, last_seen);
     nl_secure_zero(plain, plain_len);
     nl_free(plain);
-    return st;
+    if (st != NL_OK) {
+        return st;
+    }
+    *have_primary = 1;
+    return NL_OK;
+}
+
+nl_status nl_store_clock_read_ex(nl_store *store, const char *license_id,
+                                 int64_t *last_seen, int *tampered) {
+    int64_t primary = 0;
+    int64_t anchor = 0;
+    int have_primary = 0;
+    int have_anchor = 0;
+    nl_status st;
+    nl_status anchor_st;
+
+    if (store == NULL || license_id == NULL || last_seen == NULL) {
+        return NL_E_INVALID_ARGUMENT;
+    }
+    if (tampered != NULL) {
+        *tampered = 0;
+    }
+    *last_seen = 0;
+
+    st = nl_clock_read_primary(store, license_id, &primary, &have_primary);
+    anchor_st = nl_platform_anchor_read(store->app_name, license_id, &anchor,
+                                        &have_anchor);
+
+    if (st != NL_OK && st != NL_E_NOT_FOUND) {
+        /* The primary record exists but is damaged or fails
+         * authentication: fall back to the anchor so a rollback cannot
+         * benefit from the damage, and report the inconsistency. */
+        if (have_anchor) {
+            *last_seen = anchor;
+            if (tampered != NULL) {
+                *tampered = 1;
+            }
+            return NL_OK;
+        }
+        return st;
+    }
+
+    if (have_primary && have_anchor && anchor > primary) {
+        /* The primary record is lower than the anchor: the store was
+         * rolled back (writes go to the primary record first), so the
+         * higher anchor value wins and the inconsistency is reported. */
+        *last_seen = anchor;
+        if (tampered != NULL) {
+            *tampered = 1;
+        }
+        return NL_OK;
+    }
+    if (have_primary) {
+        *last_seen = primary;
+        return NL_OK;
+    }
+    if (have_anchor) {
+        /* The primary record is simply absent (fresh install or a wiped
+         * store directory); the anchor still bounds the clock. */
+        *last_seen = anchor;
+        return NL_OK;
+    }
+    return anchor_st != NL_OK ? anchor_st : NL_E_NOT_FOUND;
+}
+
+nl_status nl_store_clock_read(nl_store *store, const char *license_id,
+                              int64_t *last_seen) {
+    return nl_store_clock_read_ex(store, license_id, last_seen, NULL);
 }
 
 nl_status nl_store_clock_write(nl_store *store, const char *license_id,
@@ -226,6 +299,8 @@ nl_status nl_store_clock_write(nl_store *store, const char *license_id,
     if (store == NULL || license_id == NULL || last_seen < 0) {
         return NL_E_INVALID_ARGUMENT;
     }
+    /* The anchor is written last: a benign crash can therefore only leave
+     * the anchor stale (lower), never higher than the primary record. */
     st = nl_clock_encode(license_id, last_seen, &plain, &plain_len);
     if (st != NL_OK) {
         return st;
@@ -254,7 +329,14 @@ nl_status nl_store_clock_write(nl_store *store, const char *license_id,
     st = nl_platform_write_file(store->clock_path, file, file_len);
     nl_secure_zero(file, file_len);
     nl_free(file);
-    return st;
+    if (st != NL_OK) {
+        return st;
+    }
+    st = nl_platform_anchor_write(store->app_name, license_id, last_seen);
+    if (st != NL_OK) {
+        return NL_E_IO;
+    }
+    return NL_OK;
 }
 
 nl_status nl_store_clock_clear(nl_store *store) {
@@ -262,4 +344,143 @@ nl_status nl_store_clock_clear(nl_store *store) {
         return NL_E_INVALID_ARGUMENT;
     }
     return nl_platform_delete_file(store->clock_path);
+}
+
+/* ------------------------------------------------------------------ */
+/* CRL freshness pin                                                  */
+/* ------------------------------------------------------------------ */
+
+/* Smallest protected record: an 8-byte little-endian timestamp. */
+static nl_status nl_crl_pin_encode(int64_t issued_at, uint8_t **out,
+                                   size_t *out_len) {
+    uint8_t *buf;
+    if (issued_at <= 0) {
+        return NL_E_INVALID_ARGUMENT;
+    }
+    buf = (uint8_t *)calloc(1u, 8u);
+    if (buf == NULL) {
+        return NL_E_NO_MEMORY;
+    }
+    nl_write_i64le(buf, issued_at);
+    *out = buf;
+    *out_len = 8u;
+    return NL_OK;
+}
+
+static nl_status nl_crl_pin_decode(const uint8_t *buf, size_t len,
+                                   int64_t *issued_at) {
+    if (buf == NULL || len != 8u) {
+        return NL_E_MALFORMED;
+    }
+    *issued_at = nl_read_i64le(buf);
+    if (*issued_at <= 0) {
+        return NL_E_MALFORMED;
+    }
+    return NL_OK;
+}
+
+nl_status nl_store_crl_pin_read(nl_store *store, int64_t *issued_at,
+                                int *found) {
+    uint8_t *file = NULL;
+    size_t file_len = 0;
+    uint8_t *plain = NULL;
+    size_t plain_len = 0;
+    int64_t primary = 0;
+    int64_t anchor = 0;
+    int have_primary = 0;
+    int have_anchor = 0;
+    nl_status st;
+    size_t protected_len;
+
+    if (store == NULL || issued_at == NULL || found == NULL) {
+        return NL_E_INVALID_ARGUMENT;
+    }
+    *found = 0;
+    *issued_at = 0;
+
+    /* Primary: protected crl.bin record next to the clock cache. */
+    st = nl_platform_read_file(store->crl_path, &file, &file_len);
+    if (st == NL_OK) {
+        if (file_len >= 8u && memcmp(file, NL_PROTECT_MAGIC, 4u) == 0) {
+            protected_len = nl_read_u32le(file + 4u);
+            if (protected_len == file_len - 8u) {
+                if (nl_platform_unprotect(store->app_name, file + 8u,
+                                          protected_len, &plain,
+                                          &plain_len) == NL_OK) {
+                    if (nl_crl_pin_decode(plain, plain_len, &primary) ==
+                        NL_OK) {
+                        have_primary = 1;
+                    }
+                    nl_secure_zero(plain, plain_len);
+                    nl_free(plain);
+                }
+            }
+        }
+        nl_free(file);
+    }
+
+    /* Anchor: a lower bound survives even if the store directory is wiped. */
+    if (nl_platform_anchor_read(store->app_name, "_crl", &anchor,
+                                &have_anchor) != NL_OK ||
+        (have_anchor && anchor <= 0)) {
+        have_anchor = 0;
+    }
+
+    if (!have_primary && !have_anchor) {
+        return NL_E_NOT_FOUND;
+    }
+    /* Take the highest source: a rolled-back store never lowers the pin. */
+    *issued_at = (have_primary && primary >= anchor) ? primary : anchor;
+    *found = 1;
+    return NL_OK;
+}
+
+nl_status nl_store_crl_pin_write(nl_store *store, int64_t issued_at) {
+    uint8_t *plain = NULL;
+    size_t plain_len = 0;
+    uint8_t *protected = NULL;
+    size_t protected_len = 0;
+    uint8_t *file = NULL;
+    size_t file_len;
+    nl_status st;
+
+    if (store == NULL) {
+        return NL_E_INVALID_ARGUMENT;
+    }
+    st = nl_crl_pin_encode(issued_at, &plain, &plain_len);
+    if (st != NL_OK) {
+        return st;
+    }
+    st = nl_platform_protect(store->app_name, plain, plain_len, &protected,
+                             &protected_len);
+    nl_secure_zero(plain, plain_len);
+    nl_free(plain);
+    if (st != NL_OK) {
+        return st;
+    }
+    if (protected_len > 0xFFFFFFFFu) {
+        nl_free(protected);
+        return NL_E_UNSUPPORTED;
+    }
+    file_len = 8u + protected_len;
+    file = (uint8_t *)malloc(file_len);
+    if (file == NULL) {
+        nl_free(protected);
+        return NL_E_NO_MEMORY;
+    }
+    memcpy(file, NL_PROTECT_MAGIC, 4u);
+    nl_write_u32le(file + 4u, (uint32_t)protected_len);
+    memcpy(file + 8u, protected, protected_len);
+    nl_free(protected);
+    st = nl_platform_write_file(store->crl_path, file, file_len);
+    nl_secure_zero(file, file_len);
+    nl_free(file);
+    if (st != NL_OK) {
+        return st;
+    }
+    if (nl_platform_anchor_write(store->app_name, "_crl", issued_at) !=
+        NL_OK) {
+        return NL_E_IO;
+    }
+    return NL_OK;
 }

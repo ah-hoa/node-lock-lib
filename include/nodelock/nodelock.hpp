@@ -169,54 +169,42 @@ public:
      * @param skew_seconds Clock skew tolerance.
      * @param rollback_tolerance Clock rollback tolerance.
      * @param flags NL_VERIFY_FLAG_* bits.
+     * @param expected_product_id Optional: required product id.
+     * @param expected_key_hash Optional: pinned key fingerprint
+     *                          (see nl_key_fingerprint()); licenses signed
+     *                          by any other key are rejected.
      */
     static License parse(std::string_view text,
                          const std::vector<Key> &keys,
                          std::int64_t skew_seconds = 300,
                          std::int64_t rollback_tolerance = 300,
-                         std::uint32_t flags = 0) {
-        std::vector<nl_key> raw_keys;
-        raw_keys.reserve(keys.size());
-        for (const auto &k : keys) {
-            nl_key rk{};
-            rk.kid = k.kid;
-            std::memcpy(rk.public_key, k.bytes.data(), k.bytes.size());
-            raw_keys.push_back(rk);
-        }
-        nl_verify_options opts{};
-        opts.struct_size = sizeof(opts);
-        opts.keys = raw_keys.empty() ? nullptr : raw_keys.data();
-        opts.key_count = raw_keys.size();
-        opts.clock_skew_seconds = skew_seconds;
-        opts.clock_rollback_tolerance = rollback_tolerance;
-        opts.flags = flags;
+                         std::uint32_t flags = 0,
+                         const char *expected_product_id = nullptr,
+                         const std::uint8_t *expected_key_hash = nullptr) {
+        nl_verify_options opts = make_opts(keys, skew_seconds,
+                                           rollback_tolerance, flags,
+                                           expected_product_id,
+                                           expected_key_hash);
         License lic;
         throw_if(nl_license_parse(text.data(), text.size(), &opts, &lic.license_),
                  "nl_license_parse");
         return lic;
     }
 
-    /** @brief Load, parse, and verify a license file. */
+    /** @brief Load, parse, and verify a license file.
+     *
+     * Parameters are the same as parse(). */
     static License load_file(const std::string &path,
                              const std::vector<Key> &keys,
                              std::int64_t skew_seconds = 300,
                              std::int64_t rollback_tolerance = 300,
-                             std::uint32_t flags = 0) {
-        std::vector<nl_key> raw_keys;
-        raw_keys.reserve(keys.size());
-        for (const auto &k : keys) {
-            nl_key rk{};
-            rk.kid = k.kid;
-            std::memcpy(rk.public_key, k.bytes.data(), k.bytes.size());
-            raw_keys.push_back(rk);
-        }
-        nl_verify_options opts{};
-        opts.struct_size = sizeof(opts);
-        opts.keys = raw_keys.empty() ? nullptr : raw_keys.data();
-        opts.key_count = raw_keys.size();
-        opts.clock_skew_seconds = skew_seconds;
-        opts.clock_rollback_tolerance = rollback_tolerance;
-        opts.flags = flags;
+                             std::uint32_t flags = 0,
+                             const char *expected_product_id = nullptr,
+                             const std::uint8_t *expected_key_hash = nullptr) {
+        nl_verify_options opts = make_opts(keys, skew_seconds,
+                                           rollback_tolerance, flags,
+                                           expected_product_id,
+                                           expected_key_hash);
         License lic;
         throw_if(nl_license_load_file(path.c_str(), &opts, &lic.license_),
                  "nl_license_load_file");
@@ -233,6 +221,8 @@ public:
      * @param skew_seconds Clock skew tolerance.
      * @param rollback_tolerance Clock rollback tolerance.
      * @param flags NL_VERIFY_FLAG_* bits.
+     * @param expected_product_id Optional: required product id.
+     * @param expected_key_hash Optional: pinned key fingerprint.
      * @return NL_OK or another nl_status value.
      */
     nl_status check(const Machine &machine, std::int64_t now_unix,
@@ -240,22 +230,13 @@ public:
                     const std::vector<Key> &keys = {},
                     std::int64_t skew_seconds = 300,
                     std::int64_t rollback_tolerance = 300,
-                    std::uint32_t flags = 0) const {
-        std::vector<nl_key> raw_keys;
-        raw_keys.reserve(keys.size());
-        for (const auto &k : keys) {
-            nl_key rk{};
-            rk.kid = k.kid;
-            std::memcpy(rk.public_key, k.bytes.data(), k.bytes.size());
-            raw_keys.push_back(rk);
-        }
-        nl_verify_options opts{};
-        opts.struct_size = sizeof(opts);
-        opts.keys = raw_keys.empty() ? nullptr : raw_keys.data();
-        opts.key_count = raw_keys.size();
-        opts.clock_skew_seconds = skew_seconds;
-        opts.clock_rollback_tolerance = rollback_tolerance;
-        opts.flags = flags;
+                    std::uint32_t flags = 0,
+                    const char *expected_product_id = nullptr,
+                    const std::uint8_t *expected_key_hash = nullptr) const {
+        nl_verify_options opts = make_opts(keys, skew_seconds,
+                                           rollback_tolerance, flags,
+                                           expected_product_id,
+                                           expected_key_hash);
         nl_license_info raw_info{};
         const nl_status st = nl_license_check(license_, &machine.raw(), now_unix,
                                               &opts, &raw_info);
@@ -272,6 +253,33 @@ public:
 
 private:
     nl_license *license_ = nullptr;
+
+    /** @brief Build a version-checked nl_verify_options for the C API. */
+    static nl_verify_options make_opts(const std::vector<Key> &keys,
+                                       std::int64_t skew_seconds,
+                                       std::int64_t rollback_tolerance,
+                                       std::uint32_t flags,
+                                       const char *expected_product_id,
+                                       const std::uint8_t *expected_key_hash) {
+        std::vector<nl_key> raw_keys;
+        raw_keys.reserve(keys.size());
+        for (const auto &k : keys) {
+            nl_key rk{};
+            rk.kid = k.kid;
+            std::memcpy(rk.public_key, k.bytes.data(), k.bytes.size());
+            raw_keys.push_back(rk);
+        }
+        nl_verify_options opts{};
+        opts.struct_size = sizeof(opts);
+        opts.keys = raw_keys.empty() ? nullptr : raw_keys.data();
+        opts.key_count = raw_keys.size();
+        opts.clock_skew_seconds = skew_seconds;
+        opts.clock_rollback_tolerance = rollback_tolerance;
+        opts.flags = flags;
+        opts.expected_product_id = expected_product_id;
+        opts.expected_key_hash = expected_key_hash;
+        return opts;
+    }
 };
 
 } // namespace nodelock

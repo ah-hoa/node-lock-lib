@@ -21,9 +21,9 @@ extern "C" {
 /** @name Library version */
 /** @{ */
 #define NL_VERSION_MAJOR 1
-#define NL_VERSION_MINOR 0
+#define NL_VERSION_MINOR 1
 #define NL_VERSION_PATCH 0
-#define NL_VERSION_STRING "1.0.0"
+#define NL_VERSION_STRING "1.1.0"
 /** @} */
 
 /** @name Fixed sizes */
@@ -83,7 +83,10 @@ typedef enum nl_status {
     NL_E_NO_MEMORY = 16,          /**< Allocation failed. */
     NL_E_FEATURE_DISABLED = 17,   /**< Reserved for application-level denial. */
     NL_E_VERSION_NOT_ALLOWED = 18,/**< Reserved for application-level denial. */
-    NL_E_TPM = 19                 /**< A TPM operation failed. */
+    NL_E_TPM = 19,                /**< A TPM operation failed. */
+    NL_E_PRODUCT_MISMATCH = 20,   /**< License product id differs from @c expected_product_id. */
+    NL_E_KEY_MISMATCH = 21,       /**< Signing key differs from the pinned key hash. */
+    NL_E_CRL_ROLLBACK = 22        /**< CRL is older than a previously seen CRL. */
 } nl_status;
 
 /**
@@ -132,8 +135,8 @@ typedef struct nl_machine {
  * @brief Decoded license terms and verification results.
  *
  * nl_check() and nl_license_check() fill this structure. String fields are
- * NUL-terminated. The application must still compare @c product_id with its
- * own expected product id; the library does not enforce it.
+ * NUL-terminated. When @c expected_product_id is set in the verify options,
+ * the library also enforces the product id itself.
  */
 typedef struct nl_license_info {
     uint8_t format_version;                    /**< License format version (1). */
@@ -157,25 +160,37 @@ typedef struct nl_license_info {
     int signature_verified;                    /**< Non-zero when the signature was valid. */
     int clock_rollback_detected;               /**< Non-zero when a rollback was detected. */
     int store_available;                       /**< Non-zero when the local store was used. */
+    int strong_required;                       /**< Non-zero when the license demands a strong component (vendor-set). */
+    uint32_t matched_strong;                   /**< Strong components matched by the last check. */
 } nl_license_info;
 
 /** @brief Parse and verify without checking the signature. Debug only. */
 #define NL_VERIFY_FLAG_NO_SIGNATURE 0x0001u
-/** @brief Report but do not fail on a clock rollback. Debug/compatibility only. */
+/** @brief Report but do not fail on a clock rollback or anchor tamper.
+ *  Debug/compatibility only. Strict checking is the default. */
 #define NL_VERIFY_FLAG_IGNORE_CLOCK_ROLLBACK 0x0002u
-/** @brief Accept a physical-issued license when running in a VM. */
+/** @brief Accept a machine that moved into or out of a VM since issuance. */
 #define NL_VERIFY_FLAG_ALLOW_VM_CHANGE 0x0004u
-/** @brief Return NL_E_CLOCK_ROLLBACK when a rollback is detected. */
+/** @brief Deprecated. Strict clock handling is now the default and this
+ *  flag is accepted (and ignored) for source compatibility. */
 #define NL_VERIFY_FLAG_STRICT_CLOCK 0x0008u
 
 /**
  * @brief Options shared by license and CRL verification.
  *
  * Zero-initialize the structure and set @c struct_size to
- * @c sizeof(nl_verify_options) before passing it to the library. @c keys may
- * be NULL when @c key_count is zero or when NL_VERIFY_FLAG_NO_SIGNATURE is
- * set. @c crl_data is optional; when supplied, it is parsed and enforced by
- * nl_check() and nl_license_check().
+ * @c sizeof(nl_verify_options) before passing it to the library. A
+ * @c struct_size other than @c sizeof(nl_verify_options), negative tolerance
+ * values, or unknown NL_VERIFY_FLAG_* bits are rejected with
+ * NL_E_INVALID_ARGUMENT. @c keys may be NULL when @c key_count is zero or
+ * when NL_VERIFY_FLAG_NO_SIGNATURE is set. @c crl_data is optional; when
+ * supplied, it is parsed and enforced by nl_check() and nl_license_check().
+ *
+ * @c expected_product_id (optional) makes the library reject a license for a
+ * different product instead of leaving the comparison to the application.
+ * @c expected_key_hash (optional) pins the vendor public key: it must be the
+ * 32-byte nl_key_fingerprint() of the trusted public key; a license signed by
+ * any other key is rejected with NL_E_KEY_MISMATCH.
  */
 typedef struct nl_verify_options {
     uint32_t struct_size;              /**< Set to sizeof(nl_verify_options). */
@@ -187,6 +202,8 @@ typedef struct nl_verify_options {
     size_t crl_len;                    /**< Length of @c crl_data. */
     uint32_t flags;                    /**< NL_VERIFY_FLAG_* bits. */
     void *user;                        /**< Reserved for the application. */
+    const char *expected_product_id;   /**< Optional: required product id. */
+    const uint8_t *expected_key_hash;  /**< Optional: pinned key fingerprint. */
 } nl_verify_options;
 
 /** @brief Initialize crypto and platform services.
@@ -226,10 +243,34 @@ nl_status nl_key_to_text(const nl_key *key, char *out, size_t out_cap, size_t *o
  * @return NL_OK, NL_E_INVALID_ARGUMENT, or an I/O status. */
 nl_status nl_public_key_save(const nl_key *key, const char *path);
 
-/** @brief Load a public key file written by nl_public_key_save().
- * @return NL_OK, NL_E_INVALID_ARGUMENT, NL_E_NOT_FOUND, NL_E_IO, or
- *         NL_E_MALFORMED. */
+/**
+ * @brief Compute a stable fingerprint of a vendor public key.
+ *
+ * The result is a BLAKE2b-256 digest over a domain-separated @c public_key.
+ * It can be embedded in an application (or distributed through a second
+ * channel) and later passed to nl_public_key_load_pinned() or to
+ * @c nl_verify_options::expected_key_hash, so a swapped key file is detected
+ * even when its signature would otherwise verify.
+ *
+ * @param public_key 32-byte Ed25519 public key.
+ * @param out Receives the 32-byte fingerprint.
+ * @return NL_OK, NL_E_INVALID_ARGUMENT, or NL_E_CRYPTO. */
+nl_status nl_key_fingerprint(const uint8_t public_key[NL_PUBLIC_KEY_BYTES],
+                             uint8_t out[NL_HASH_BYTES]);
+
+/** @brief Load a public key from a file saved with nl_public_key_save(). */
 nl_status nl_public_key_load(nl_key *key, const char *path);
+
+/** @brief Load a public key file and verify it against a pinned fingerprint.
+ *
+ * @param key Receives the loaded key.
+ * @param path Path of a file written by nl_public_key_save().
+ * @param expected_hash Fingerprint previously computed with
+ *                      nl_key_fingerprint(). NULL disables the check.
+ * @return NL_OK, NL_E_KEY_MISMATCH when the key differs from the pinned
+ *         hash, or the statuses of nl_public_key_load(). */
+nl_status nl_public_key_load_pinned(nl_key *key, const char *path,
+                                    const uint8_t expected_hash[NL_HASH_BYTES]);
 
 /* ------------------------------------------------------------------ */
 /* Machine fingerprint                                                */
@@ -328,18 +369,19 @@ void nl_license_free(nl_license *license);
 /** @brief Load, verify, check, and update the rollback store.
  *
  * This is the entry point most applications should use. It accepts either
- * @c NLL1.... text or a file path, verifies the signature, collects the local
- * machine, opens the store keyed by the license's product id, applies clock
- * rollback policy, checks time/CRL/fingerprint/VM, and writes the new
- * high-water mark on success.
+ * @c NLL1.... text or a file path, verifies the signature (optionally against
+ * @c expected_key_hash), collects the local machine, opens the store keyed by
+ * @c expected_product_id when set (otherwise the license's product id),
+ * enforces the product id, applies strict clock-rollback protection backed by
+ * a second "anchor" record, checks time/CRL (with CRL freshness anchoring)/
+ * fingerprint/VM direction, and writes the new high-water mark on success.
+ * A failing high-water-mark write is an error (fail closed).
  *
  * @param license_input License text or file path.
  * @param opts Verification options.
  * @param now_unix Evaluation time; 0 means "use the current time".
  * @param out_info Receives the decoded terms and check results.
- * @return NL_OK or another nl_status value.
- * @note The application must still compare @c out_info->product_id with its
- *       own expected product id. */
+ * @return NL_OK or another nl_status value. */
 nl_status nl_check(const char *license_input,
                    const nl_verify_options *opts,
                    int64_t now_unix,
@@ -431,6 +473,23 @@ nl_status nl_store_license_clear(nl_store *store);
  * license id. */
 nl_status nl_store_clock_read(nl_store *store, const char *license_id,
                               int64_t *last_seen);
+/** @brief Read the clock high-water mark with tamper reporting.
+ *
+ * Reconciles the protected primary record with the plaintext-but-monotonic
+ * anchor record kept outside the store directory (registry on Windows,
+ * @c $XDG_CONFIG_HOME/nodelock/<app>/anchor on Linux). The effective value is
+ * the highest of whatever sources are readable, so an attacker cannot benefit
+ * from deleting or rewriting the primary record.
+ *
+ * @param tampered Receives non-zero when the two records are inconsistent
+ *                 with a benign update sequence (for example, the primary
+ *                 record is lower than the anchor, or the primary record
+ *                 failed authentication while the anchor exists). May be NULL.
+ * @return NL_OK, NL_E_NOT_FOUND when neither source holds a value, or
+ *         NL_E_TAMPERED when the primary record failed authentication and no
+ *         anchor value is available. */
+nl_status nl_store_clock_read_ex(nl_store *store, const char *license_id,
+                                 int64_t *last_seen, int *tampered);
 /** @brief Write the clock high-water mark for a license id. */
 nl_status nl_store_clock_write(nl_store *store, const char *license_id,
                                int64_t last_seen);

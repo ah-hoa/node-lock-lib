@@ -197,9 +197,11 @@ void nl_machine_release(nl_machine *machine) {
 }
 
 int nl_fp_match(const nl_license *license, const nl_machine *machine,
-                uint32_t *matched_out, int *composite_out) {
+                uint32_t *matched_out, int *composite_out,
+                uint32_t *matched_strong_out) {
     uint8_t composite[NL_HASH_BYTES];
     uint32_t matched = 0;
+    uint32_t matched_strong = 0;
     size_t i;
     int composite_match = 0;
 
@@ -208,6 +210,9 @@ int nl_fp_match(const nl_license *license, const nl_machine *machine,
     }
     if (composite_out != NULL) {
         *composite_out = 0;
+    }
+    if (matched_strong_out != NULL) {
+        *matched_strong_out = 0;
     }
     if (license == NULL || machine == NULL || license->node.part_count == 0 ||
         machine->part_count == 0) {
@@ -218,6 +223,11 @@ int nl_fp_match(const nl_license *license, const nl_machine *machine,
         nl_crypto_equal(composite, license->node.fingerprint, NL_HASH_BYTES)) {
         composite_match = 1;
         matched = (uint32_t)license->node.part_count;
+        for (i = 0; i < license->node.part_count; ++i) {
+            if (license->node.parts[i].strong) {
+                matched_strong++;
+            }
+        }
     } else {
         for (i = 0; i < license->node.part_count; ++i) {
             size_t j;
@@ -232,6 +242,9 @@ int nl_fp_match(const nl_license *license, const nl_machine *machine,
                     nl_crypto_equal(h, license->node.parts[i].hash,
                                     NL_HASH_BYTES)) {
                     matched++;
+                    if (license->node.parts[i].strong) {
+                        matched_strong++;
+                    }
                 }
                 nl_crypto_zero(h, sizeof(h));
                 break;
@@ -244,6 +257,15 @@ int nl_fp_match(const nl_license *license, const nl_machine *machine,
     }
     if (composite_out != NULL) {
         *composite_out = composite_match;
+    }
+    if (matched_strong_out != NULL) {
+        *matched_strong_out = matched_strong;
+    }
+
+    /* A license flagged strong_required never passes on weak components
+     * (for example a re-licensed cpu_id) alone. */
+    if (license->node.strong_required && matched_strong == 0u) {
+        return 0;
     }
 
     switch (license->node.policy) {
