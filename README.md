@@ -13,13 +13,20 @@ both a C API and a header-only C++17 RAII wrapper.
 - **Node-locked** — a fuzzy 2-of-3 hardware fingerprint tolerates small
   hardware changes while still pinning the license to one machine.
 - **Signed** — Ed25519 signatures; the private key lives only in vendor tools.
+- **Key and product pinning** — verification can pin the BLAKE2b-256
+  fingerprint of the trusted public key and the exact product id, so a
+  substituted key or a licence for another product fails closed.
 - **Feature and version aware** — per-feature entitlements, expiry, grace
   periods, and maximum program version.
 - **Two delivery formats** — a copy-pasteable text key (`NLL1....`) or a
   compact binary file.
-- **Revocable offline** — signed certificate revocation lists (CRLs).
-- **Clock-tamper resistant** — a machine-bound high-water-mark store detects
-  wall-clock rollback.
+- **Revocable offline** — signed certificate revocation lists (CRLs), with a
+  freshness pin so a replayed or rolled-back CRL is rejected.
+- **Clock-tamper resistant by default** — a machine-bound high-water-mark
+  store and monotonic anchors detect wall-clock rollback; rollback is fatal
+  unless explicitly tolerated.
+- **VM-direction aware** — a licence issued on physical hardware fails inside
+  a VM (and vice versa) unless the vendor opts in.
 - **TPM aware** — TPM endorsement keys can join the fingerprint and TPM
   sealing can protect the clock record where hardware is available.
 
@@ -193,6 +200,7 @@ Common `issue` options:
 | `--features <a,b,c>` | Comma-separated feature list. |
 | `--policy <p>` | `strict`, `any`, or `n-of-m` (default). |
 | `--required <n>` | Parts required for `n-of-m` (default 2). |
+| `--strong-required` | Additionally require one *strong* component to match. |
 | `--binary` | Write the binary `NLLIC` file instead of text. |
 | `--out <path>` | Output path (default: stdout). |
 
@@ -212,7 +220,10 @@ verification requires at least one `--key` unless `--no-signature` is given.
 | `--check` | Also match the license against this machine. |
 | `--now <date\|unix>` | Evaluation time (default: now). |
 | `--crl <file>` | Enforce a signed revocation list. |
-| `--allow-vm-change` | Accept a VM where the license was issued. |
+| `--allow-vm-change` | Accept a machine whose VM state differs from the license. |
+| `--product <id>` | Require this exact product id. |
+| `--pin <hash>` | Pinned public-key fingerprint (64 hex chars); licenses signed by any other key are rejected. Computed with `--pin-gen`. |
+| `--pin-gen` | Print the fingerprint (`nl_key_fingerprint()`) of each `--key` and exit. |
 
 Exit code `0` means success, `1` means a usage error, and `2` means a
 verification or I/O failure.
@@ -247,7 +258,11 @@ int main(void) {
     opts.key_count = 1;
     opts.clock_skew_seconds = 300;
     opts.clock_rollback_tolerance = 300;
-    opts.flags = NL_VERIFY_FLAG_STRICT_CLOCK;
+    opts.expected_product_id = "demo-app";
+
+    /* Pin the public key fingerprint so a substituted key cannot be
+     * injected (compute once with nodelock-inspect --pin-gen). */
+    /* opts.expected_key_hash = pinned_fingerprint; */
 
     /* Accepts either an "NLL1...." text key or a file path. */
     st = nl_check("license.txt", &opts, (int64_t)time(NULL), &info);
@@ -277,6 +292,8 @@ Lower-level calls are also available:
 - `nl_license_check` / `nl_license_check_text` — check an already-parsed
   license against a machine, clock, and CRL.
 - `nl_machine_collect` — collect fingerprint components yourself.
+- `nl_key_fingerprint` — compute the BLAKE2b-256 fingerprint used for key
+  pinning (`expected_key_hash` / `--pin`).
 - `nl_store_*` — manage the local license file and clock record directly.
 
 `nl_platform_time_unix()` is an internal helper; applications normally pass
@@ -295,8 +312,7 @@ using namespace nodelock;
 int main() {
     Key key = Key::from_text(read_file("vendor.pub"));
     License lic = License::load_file("license.txt", {key},
-                                     300 /* skew */, 300 /* rollback */,
-                                     NL_VERIFY_FLAG_STRICT_CLOCK);
+                                     300 /* skew */, 300 /* rollback */, 0);
 
     Machine machine;
     LicenseInfo info;
@@ -341,8 +357,9 @@ Policies:
 - **`strict`** — every component recorded in the license must match.
 
 A license issued on physical hardware is rejected when checked inside a virtual
-machine unless `NL_VERIFY_FLAG_ALLOW_VM_CHANGE` is set. The reverse direction
-(VM-issued license on physical hardware) is accepted.
+machine — and the other way around. `NL_VERIFY_FLAG_ALLOW_VM_CHANGE` (or
+`--allow-vm-change`) accepts a machine whose VM state differs from the state
+the vendor observed at issuance.
 
 ## License terms
 
@@ -352,6 +369,8 @@ Each license carries:
 - `issued_at`, `not_before`, `expires_at` (`0` = perpetual), `grace_days`
 - `max_version` (`0` = unlimited) and an optional `serial`
 - a list of feature names (up to `NL_MAX_FEATURES`, 64)
+- `strong_required` — demands that one strong (stable) fingerprint component
+  matches, so weak components alone cannot satisfy verification
 - the salt, composite fingerprint, policy, and per-part hashes
 
 Verification returns `NL_E_NOT_YET_VALID` before `not_before` and
@@ -368,13 +387,29 @@ it has seen for a license id in a machine-bound record:
 - **Linux** — TPM sealing when tpm2-tss and a TPM are available; otherwise a
   plain copy with `0600` permissions.
 
+Besides the clock record, two monotonic anchors persist **outside** the store
+so that deleting or rolling back the store directory cannot reset expiry
+protection:
+
+- a **clock anchor** recording the newest high-water mark per license id, kept
+  in a protected location (`HKCU\Software\NodeLock\Anchor\<app>` on Windows,
+  `$XDG_CONFIG_HOME/nodelock/<app>/anchor` on Linux);
+- a **CRL freshness pin** recording the newest CRL `issued_at` that any check
+  has accepted. A replayed or older CRL is rejected with
+  `NL_E_CRL_ROLLBACK` even if the anchor store was wiped.
+
+An anchor newer than the clock record wins (and marks the clock store
+tampered); if both sources are missing the check proceeds normally.
+
 On each check the stored high-water mark is compared with the current time. A
 backwards jump larger than `clock_rollback_tolerance` sets
-`info.clock_rollback_detected`. It is fatal (`NL_E_CLOCK_ROLLBACK`) only when
-`NL_VERIFY_FLAG_STRICT_CLOCK` is set and
-`NL_VERIFY_FLAG_IGNORE_CLOCK_ROLLBACK` is not. When a rollback is detected the
-effective time is clamped to the stored high-water mark, so an expired license
-cannot be revived by moving the clock backwards.
+`info.clock_rollback_detected` and is fatal (`NL_E_CLOCK_ROLLBACK`, or
+`NL_E_TAMPERED` when the record disagrees with the anchor) unless
+`NL_VERIFY_FLAG_IGNORE_CLOCK_ROLLBACK` is set. Strict clock handling is the
+**default** since 1.1.0; the old `NL_VERIFY_FLAG_STRICT_CLOCK` flag is
+deprecated and accepted as a no-op for source compatibility. When a rollback
+is detected the effective time is clamped to the stored high-water mark, so an
+expired license cannot be revived by moving the clock backwards.
 
 The store lives under:
 
@@ -557,12 +592,18 @@ The generated site is written to `build/docs/html/index.html`. Doxygen uses
 - Keep `vendor.key` offline and out of source control. Prefer an encrypted
   keypair (`--password`).
 - Ship only `vendor.pub` and `nodelock` (never `nodelock_sign`).
+- Pin what you verify: record the output of `nodelock-inspect --pin-gen` at
+  build time and pass it via `expected_key_hash`, and set
+  `expected_product_id` (or `--product`) so a license for a different product
+  is not silently accepted.
 - `NL_VERIFY_FLAG_NO_SIGNATURE` and `NL_VERIFY_FLAG_IGNORE_CLOCK_ROLLBACK`
   are for inspection and debugging. Never enable them in an enforcement path.
 - A fingerprint is a convenience binding, not a cryptographic identity. Use
-  `strict` where the hardware is stable, and `n-of-m` where it is not.
-- The clock store raises the cost of clock tampering; it is not a substitute
-  for a trusted time source when one is available.
+  `strict` where the hardware is stable, and `n-of-m` where it is not; add
+  `--strong-required` when weak `cpu_id` evidence alone should never suffice.
+- The clock store and its anchors raise the cost of clock tampering and store
+  rollback; they are not a substitute for a trusted time source when one is
+  available.
 
 ## Repository layout
 

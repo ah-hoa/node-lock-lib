@@ -5,7 +5,7 @@ applications on Windows and Linux. This manual explains the licensing model,
 the recommended integration patterns, every command-line option, and the
 public C and C++ APIs.
 
-- **Library version:** 1.0.0
+- **Library version:** 1.1.0
 - **Formats:** text key (`NLL1....`) or binary license file
 - **Crypto:** Ed25519 signatures, BLAKE2b-256, XChaCha20-Poly1305, Argon2id
 - **Platforms:** Windows 10/11 and Linux (x86-64 and ARM64 where the platform
@@ -475,13 +475,13 @@ denial. Reissue the CRL before it expires if you rely on revocation.
 
 ### 6.8 Virtual machines and CI
 
-A license issued on physical hardware records `is_virtual_machine = 0`. If the
-same license is later checked inside a virtual machine, the check fails with
-`NL_E_NODE_MISMATCH` unless `NL_VERIFY_FLAG_ALLOW_VM_CHANGE` is set (or
-`--allow-vm-change` is passed to `nodelock-inspect`).
-
-A license issued **on** a VM can be checked on physical hardware; the strict
-direction is physical-issued → VM.
+Since 1.1.0 the VM check compares the state recorded at issuance with the
+state of the checking machine in **both** directions: a license issued on
+physical hardware fails inside a VM, and a license issued inside a VM fails
+on physical hardware. Both fail with `NL_E_NODE_MISMATCH` unless
+`NL_VERIFY_FLAG_ALLOW_VM_CHANGE` is set (or `--allow-vm-change` is passed to
+`nodelock-inspect`), which opts in to accepting a machine whose VM state
+differs from the license.
 
 For CI, issue a dedicated license from a request generated in the CI image and
 set `--allow-vm-change` only if the image may move between virtual and physical
@@ -508,6 +508,10 @@ nl_public_key_load(&keys[1], "vendor-2026.pub");
 opts.keys = keys;
 opts.key_count = 2;
 ```
+
+Note that `expected_key_hash` pins the *signing key's* fingerprint. During a
+rotation window either omit the pin, or issue a single pin for the key that
+signed each license and update it when the old key is retired.
 
 ### 6.10 Air-gapped and offline delivery
 
@@ -743,6 +747,7 @@ Creates a license from a node request.
 | `--features <a,b,c>` | Comma-separated feature list. Repeatable and combinable with `--feature`. |
 | `--policy <p>` | `strict`, `any`, or `n-of-m` (also `nom`, `n_of_m`). Default `n-of-m`. |
 | `--required <n>` | Parts required for `n-of-m`. Default `2` when the request has at least two parts, otherwise `1`. |
+| `--strong-required` | Additionally require one *strong* component to match at verification time; a request without strong components cannot be issued with this option. |
 | `--binary` | Write the binary `NLLIC` file instead of text. |
 | `--out <path>` | Output path. Default: stdout. |
 
@@ -783,6 +788,9 @@ A request may legitimately have an empty product id; in that case you must pass
 - `any` — at least one component must match.
 - `n-of-m` — at least `--required` components must match. `--required` must not
   exceed the number of parts in the request.
+- `--strong-required` adds an independent requirement: at least one strong
+  part (machine id, system UUID, or TPM key) must match, so weak `cpu_id`
+  evidence alone can never satisfy the license.
 - The request itself always uses `n-of-m`; `--policy` overrides it for the
   license.
 
@@ -919,13 +927,16 @@ supplied, the license is also matched against the current machine and clock.
 | Option | Meaning |
 | --- | --- |
 | `--key <file\|text>` | Vendor public key. Repeatable, up to 16. Accepts a file path, an `NLPUB1....` string, or a 64-character hex public key. |
+| `--pin <hash>` | Pinned public-key fingerprint (64 hex characters, print it with `--pin-gen`). Any license signed by a different key fails with `NL_E_KEY_MISMATCH`. |
+| `--pin-gen` | Print the fingerprint (`nl_key_fingerprint()`) of each `--key` and exit. Record the value at build time and embed it in the application. |
+| `--product <id>` | Require this exact product id; a license naming another product fails with `NL_E_PRODUCT_MISMATCH`. |
 | `--no-signature` | Parse without checking the signature. Debug only. |
 | `--check` | Also match against this machine, clock, and optional CRL. |
 | `--now <date\|unix>` | Evaluation time. Default: current time. |
 | `--crl <file>` | Enforce a signed revocation list. |
-| `--allow-vm-change` | Accept a VM when the license was issued on physical hardware. |
+| `--allow-vm-change` | Accept a machine whose VM state differs from the license. |
 | `--flags <n>` | Advanced: replace the verification flag bits with the integer `n`. |
-| `-v`, `--verbose` | Dump the fingerprint parts, salt, and virtual-node flag. |
+| `-v`, `--verbose` | Dump the fingerprint parts, salt, and virtual node flag. |
 | `-q`, `--quiet` | Suppress the normal report; only errors are printed. |
 | `--version` | Print the version. |
 | `-h`, `--help` | Print help. |
@@ -989,6 +1000,13 @@ nodelock-inspect --no-signature license.txt
 
 # Explain the fingerprint
 nodelock-inspect -v --key vendor.pub license.txt
+
+# Compute the fingerprint to embed in your application
+nodelock-inspect --key vendor.pub --pin-gen
+
+# Enforce the pinned key fingerprint and product id
+nodelock-inspect --key vendor.pub --pin <64-hex-fingerprint> \
+    --product acme-editor --check license.txt
 ```
 
 **Exit codes**
@@ -1196,7 +1214,7 @@ opts.keys = &key;              /* array of nl_key */
 opts.key_count = 1;
 opts.clock_skew_seconds = 300;
 opts.clock_rollback_tolerance = 300;
-opts.flags = NL_VERIFY_FLAG_STRICT_CLOCK;
+/* Strict clock handling is the default since 1.1.0; no flag needed. */
 ```
 
 Then parse:
@@ -1225,8 +1243,15 @@ Verification flags:
 | --- | --- |
 | `NL_VERIFY_FLAG_NO_SIGNATURE` | Skip signature verification. Debug only. |
 | `NL_VERIFY_FLAG_IGNORE_CLOCK_ROLLBACK` | Do not fail on a detected rollback. Debug/compatibility only. |
-| `NL_VERIFY_FLAG_ALLOW_VM_CHANGE` | Allow a physical-issued license to run on a VM. |
-| `NL_VERIFY_FLAG_STRICT_CLOCK` | Return `NL_E_CLOCK_ROLLBACK` when a rollback is detected. |
+| `NL_VERIFY_FLAG_ALLOW_VM_CHANGE` | Allow the machine's VM state to differ from the license. |
+| `NL_VERIFY_FLAG_STRICT_CLOCK` | Deprecated since 1.1.0: strict clock handling is the default and this flag is ignored. |
+
+Since 1.1.0 the options structure also carries two optional pins:
+
+| Field | Meaning |
+| --- | --- |
+| `expected_product_id` | When non-NULL, the license must carry exactly this product id (`NL_E_PRODUCT_MISMATCH` otherwise). |
+| `expected_key_hash` | When non-NULL, the BLAKE2b-256 fingerprint (`nl_key_fingerprint()`) of the signing key must match this 32-byte value (`NL_E_KEY_MISMATCH` otherwise). Compute it once with `nodelock-inspect --pin-gen` and embed it in the application. |
 
 `nl_license_load_file` trims trailing whitespace from text keys. Binary files
 are length-exact and are never trimmed.
@@ -1236,11 +1261,14 @@ are length-exact and are never trimmed.
 `nl_check` is the entry point most applications should use. It:
 
 1. accepts either license text (`NLL1....`) or a file path;
-2. parses and verifies the signature;
+2. parses and verifies the signature (and checks `expected_key_hash` when set);
 3. collects the local machine;
-4. opens the local store using the license's `product_id`;
-5. reads the clock high-water mark and applies rollback policy;
-6. checks time, CRL, fingerprint, and VM policy;
+4. opens the local store using the license's `product_id`
+   (and `expected_product_id` when set);
+5. reads the clock high-water mark and applies rollback policy (anchors win
+   when they are newer, see section 11.3);
+6. checks time, CRL (including the freshness pin), fingerprint, strong-part
+   requirement, and VM policy;
 7. writes the new high-water mark on success;
 8. fills `nl_license_info`.
 
@@ -1273,18 +1301,13 @@ static int verify(const char *license_path, const char *public_key_path,
     opts.key_count = 1;
     opts.clock_skew_seconds = 300;
     opts.clock_rollback_tolerance = 300;
-    opts.flags = NL_VERIFY_FLAG_STRICT_CLOCK;
+    opts.expected_product_id = expected_product;
+    /* opts.expected_key_hash = pinned_key_fingerprint; (32 bytes) */
 
     /* now_unix = 0 means "use the current time". */
     st = nl_check(license_path, &opts, 0, &info);
     if (st != NL_OK) {
         fprintf(stderr, "license: %s\n", nl_status_string(st));
-        return 1;
-    }
-
-    /* nl_check does not enforce the product id; the application does. */
-    if (strcmp(info.product_id, expected_product) != 0) {
-        fprintf(stderr, "wrong product: %s\n", info.product_id);
         return 1;
     }
     if (!nl_feature_enabled(&info, "pro")) {
@@ -1590,7 +1613,7 @@ int main() {
             "license.bin", {key},
             300,  /* clock skew */
             300,  /* rollback tolerance */
-            NL_VERIFY_FLAG_STRICT_CLOCK);
+            0 /* strict clock is the default since 1.1.0 */);
 
         Machine machine;
         LicenseInfo info;
@@ -1697,6 +1720,12 @@ output buffer has room for the NUL terminator.
 | `17` | `NL_E_FEATURE_DISABLED` | Reserved for application-level feature denial. |
 | `18` | `NL_E_VERSION_NOT_ALLOWED` | Reserved for application-level version denial. |
 | `19` | `NL_E_TPM` | A TPM operation failed. |
+| `20` | `NL_E_PRODUCT_MISMATCH` | The license's product id differs from `expected_product_id` in the verify options. |
+| `21` | `NL_E_KEY_MISMATCH` | The signing key differs from the pinned fingerprint in `expected_key_hash`. |
+| `22` | `NL_E_CRL_ROLLBACK` | The supplied CRL is older than the freshness pin recorded by a previous check. |
+
+Since 1.1.0 the verification options carry two new optional pins (see
+section 8.6): `expected_product_id` and `expected_key_hash`.
 
 `nl_feature_enabled` and `nl_version_allowed` return `1`/`0`, not status codes.
 Map those failures to your own error channel, optionally using values 17 and 18.
@@ -1718,7 +1747,8 @@ Map those failures to your own error channel, optionally using values 17 and 18.
 | `max_version` | `uint32`; `0` = unlimited. |
 | `serial` | `uint32`. |
 | `features` | Up to 64 names, each 1–63 characters. |
-| Node binding | Salt (16 bytes), composite fingerprint (32 bytes), policy, required parts, up to 8 named part hashes, VM flag. |
+| `strong_required` | Set by the vendor at issue time (`--strong-required`). |
+| Node binding | Salt (16 bytes), composite fingerprint (32 bytes), policy, required parts, up to 8 named part hashes (`strong`/`weak` per part), VM flag, strong-required flag. |
 
 Additional validation:
 
@@ -1841,6 +1871,8 @@ Files:
 
 - `license.bin` — optional license blob managed through the store API.
 - `clock.bin` — protected high-water clock record.
+- `crl.bin` — protected CRL freshness pin (the newest `issued_at` any check
+  has accepted).
 
 `<app>` is the app name passed to `nl_store_open`, or the license's
 `product_id` when `nl_check` opens the store. It must be 1–63 characters from
@@ -1856,11 +1888,14 @@ On each `nl_check`:
 2. If `last_seen > now`, set the effective time to `last_seen`.
 3. If `last_seen - now > clock_rollback_tolerance`, set
    `clock_rollback_detected`.
-4. If strict clock is enabled and rollback is not ignored, return
-   `NL_E_CLOCK_ROLLBACK`.
+4. Unless `NL_VERIFY_FLAG_IGNORE_CLOCK_ROLLBACK` is set, return
+   `NL_E_CLOCK_ROLLBACK` on rollback or `NL_E_TAMPERED` when the clock record
+   and the anchor disagree. Strict clock handling is the default since
+   1.1.0; `NL_VERIFY_FLAG_STRICT_CLOCK` is deprecated (accepted, no-op).
 5. Otherwise check the license at the effective time. This prevents a backwards
    clock jump from reviving an expired license.
-6. On success, write the effective time as the new high-water mark.
+6. On success, write the effective time as the new high-water mark and refresh
+   the anchor.
 
 Related options:
 
@@ -1868,13 +1903,38 @@ Related options:
   and expiry. Only positive values are used.
 - `clock_rollback_tolerance` — how far the clock may move backwards before a
   rollback is reported.
-- `NL_VERIFY_FLAG_STRICT_CLOCK` — make a detected rollback fatal.
+- `NL_VERIFY_FLAG_STRICT_CLOCK` — deprecated no-op; strict behaviour is
+  built in since 1.1.0.
 - `NL_VERIFY_FLAG_IGNORE_CLOCK_ROLLBACK` — report but do not fail.
 
 A missing or malformed clock record does not block a valid license; it simply
 means no rollback comparison is possible until the next successful write.
 
-### 11.3 Protection methods
+### 11.3 Anchors and the CRL freshness pin
+
+Deleting or rolling back the clock store must not reset expiry protection, so
+`nl_check` maintains two monotonic anchors **outside** the store, per license
+id:
+
+- Windows: the `HKCU\Software\NodeLock\Anchor\<app>` registry key, one
+  binary record per anchor.
+- Linux: `$XDG_CONFIG_HOME/nodelock/<app>/anchor` (falling back to
+  `~/.config/nodelock/<app>/anchor`), with one `<record> <value>` line per
+  anchor.
+
+The clock anchor records the newest `last_seen` any verified check wrote,
+keyed by license id; the single `_crl` record holds the newest CRL
+`issued_at` any accepted CRL was seen with. `nl_key_fingerprint()` (see
+section 8.6) is the function behind `nodelock-inspect --pin-gen`.
+Behaviour worth knowing:
+
+- If the clock record is missing but a newer anchor exists, the anchor value
+  is used and the store is treated as tampered.
+- A CRL older than the pinned `issued_at` is rejected with
+  `NL_E_CRL_ROLLBACK`, even if the CRL itself is validly signed and not yet
+  expired. Passing a genuinely newer CRL updates the pin.
+
+### 11.4 Protection methods
 
 | Platform | Clock protection |
 | --- | --- |
@@ -1883,10 +1943,10 @@ means no rollback comparison is possible until the next successful write.
 
 On Windows, the DPAPI blob is machine-bound. On Linux without a TPM, the record
 is only as protected as the filesystem permissions; an attacker with root can
-edit it. The clock store raises the cost of casual tampering; it is not a
-substitute for a trusted time source.
+edit it. The clock store, its anchors, and the CRL pin raise the cost of casual
+tampering; they are not a substitute for a trusted time source.
 
-### 11.4 TPM behaviour
+### 11.5 TPM behaviour
 
 TPM support is opportunistic. The library never requires a TPM to verify a
 license.
@@ -1937,11 +1997,20 @@ Never ship:
 - `vendor.key`,
 - the `nodelock-issue` tool unless your commercial model intends it.
 
-### 12.3 Enforce the product id
+### 12.3 Enforce the product id and pin the key
 
-`nl_check` does not know which product your executable represents. Always
-compare `info.product_id` with a compiled-in constant. Without that check, a
-license for another product on the same machine would be accepted.
+Since 1.1.0 the verifier itself can enforce both bindings:
+
+- Pass `expected_product_id` in `nl_verify_options` (or `--product` to
+  `nodelock-inspect`). A license naming another product fails with
+  `NL_E_PRODUCT_MISMATCH`.
+- Record `nodelock-inspect --pin-gen --key vendor.pub` output at build time
+  and pass the 32-byte fingerprint as `expected_key_hash` (or `--pin`). A
+  license signed by any other key fails with `NL_E_KEY_MISMATCH`, even if
+  that key carries a valid key id you also ship.
+
+Older code compared `info.product_id` manually; that check alone no longer
+protects against a substituted public key, so prefer the verifier-side pins.
 
 ### 12.4 Do not use debug flags in production
 
@@ -1967,17 +2036,21 @@ band.
 
 ### 12.7 Clock protection limits
 
-The high-water mark detects casual rollback. On Linux without a TPM, root can
-edit or delete the record. On Windows, DPAPI protects against other users but
-not against an administrator with full control of the machine. Treat offline
-expiry as a commercial control, not a high-security guarantee.
+The high-water mark detects casual rollback, and since 1.1.0 its anchors
+survive deletion of the store directory. On Linux without a TPM, root can
+still edit the record and its anchors. On Windows, DPAPI protects against
+other users but not against an administrator with full control of the
+machine. Treat offline expiry as a commercial control, not a high-security
+guarantee.
 
 ### 12.8 Revocation limits
 
 Revocation only works if the client receives the CRL. If the application is
 fully offline and never updates its CRL, a revoked license continues to work.
-Design your update channel accordingly, and use short CRL expiry windows if you
-need revocation to be meaningful.
+Since 1.1.0 a replayed *older* CRL is rejected via the freshness pin, but the
+pin cannot force a client to download a new list. Design your update channel
+accordingly, and use short CRL expiry windows if you need revocation to be
+meaningful.
 
 ### 12.9 Anti-tampering
 
@@ -2013,12 +2086,15 @@ The machine does not satisfy the license's policy:
 
 - Not enough recorded components match.
 - The license is `strict` and one component changed.
-- The license was issued on physical hardware and is now running in a VM.
+- The license requires one strong part (`strong_required`) and only weak
+  parts (such as `cpu_id`) matched.
+- The license was issued on physical hardware and is now running in a VM, or
+  the other way around.
 - The request and license were generated on different machines.
 
 Use `nodelock-inspect -v` to see the recorded parts, and reissue from a fresh
-request if the hardware change is legitimate. `--allow-vm-change` handles the
-VM direction.
+request if the hardware change is legitimate. `--allow-vm-change` handles a
+VM-state change in either direction.
 
 ### "license not yet valid (7)"
 
@@ -2035,8 +2111,27 @@ may clamp the effective time and keep the license expired.
 ### "clock rollback detected (9)"
 
 The stored high-water mark is ahead of the current clock by more than
-`clock_rollback_tolerance`, and `NL_VERIFY_FLAG_STRICT_CLOCK` is set. Fix the
-system clock. Do not disable strict clock in production just to bypass this.
+`clock_rollback_tolerance`. Strict clock handling is the default since 1.1.0,
+so no flag is needed for this failure — and there is no strict-clock flag to
+disable any more. Fix the system clock. Do not set
+`NL_VERIFY_FLAG_IGNORE_CLOCK_ROLLBACK` in production just to bypass this.
+
+### "product mismatch (20)"
+
+The license's product id differs from `expected_product_id` (or `--product`).
+Pass the correct license for this product, or correct the id.
+
+### "key mismatch (21)"
+
+The signing key's fingerprint differs from the pinned `expected_key_hash`
+(or `--pin`). Either the license was re-signed with a different key (re-pin or
+update the shipped pin after a rotation) or the public key shipped with the
+application was replaced — treat that as tampering.
+
+### "crl rollback (22)"
+
+The supplied CRL is older than the freshness pin recorded by an earlier
+accepted CRL. Ship a newer CRL; never hand the client a stale revocation list.
 
 ### "license revoked (10)"
 
