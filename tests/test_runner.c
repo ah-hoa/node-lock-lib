@@ -10,6 +10,38 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(_WIN32)
+#include <windows.h>
+#endif
+
+void nl_test_anchor_clear(const char *app_name) {
+#if defined(_WIN32)
+    char key[256];
+    if (app_name == NULL) {
+        return;
+    }
+    snprintf(key, sizeof(key), "Software\\NodeLock\\Anchor\\%s", app_name);
+    RegDeleteTreeA(HKEY_CURRENT_USER, key);
+#else
+    const char *base = getenv("XDG_CONFIG_HOME");
+    char path[1100];
+    if (app_name == NULL) {
+        return;
+    }
+    if (base == NULL || base[0] == '\0') {
+        const char *home = getenv("HOME");
+        if (home == NULL || home[0] == '\0') {
+            return;
+        }
+        snprintf(path, sizeof(path), "%s/.config/nodelock/%s/anchor", home,
+                 app_name);
+    } else {
+        snprintf(path, sizeof(path), "%s/nodelock/%s/anchor", base, app_name);
+    }
+    remove(path);
+#endif
+}
+
 int nl_test_failures = 0;
 int nl_test_checks = 0;
 const char *nl_test_current = "";
@@ -45,6 +77,7 @@ static const test_case tests[] = {
     {"license_encode_decode", test_license_encode_decode},
     {"key_text", test_key_text},
     {"public_key_file", test_public_key_file},
+    {"key_pin", test_key_pin},
     {"node_roundtrip", test_node_roundtrip},
     {"node_rejects", test_node_rejects},
     {"node_file", test_node_file},
@@ -57,6 +90,12 @@ static const test_case tests[] = {
     {"license_vm", test_license_vm},
     {"license_crl", test_license_crl},
     {"license_check_store", test_license_check_store},
+    {"license_product_pin", test_license_product_pin},
+    {"license_opts", test_license_opts},
+    {"license_strong", test_license_strong},
+    {"license_vm_direction", test_license_vm_direction},
+    {"license_crl_rollback", test_license_crl_rollback},
+    {"license_tamper", test_license_tamper},
     {"crl_roundtrip", test_crl_roundtrip},
     {"crl_growth", test_crl_growth},
     {"crl_errors", test_crl_errors},
@@ -69,9 +108,12 @@ static const test_case tests[] = {
     {"store_clock", test_store_clock},
     {"store_errors", test_store_errors},
     {"store_clock_malformed", test_store_clock_malformed},
+    {"store_anchor", test_store_anchor},
+    {"store_crl_pin", test_store_crl_pin},
     {"platform_machine", test_platform_machine},
     {"platform_files", test_platform_files},
     {"platform_protect", test_platform_protect},
+    {"platform_anchor", test_platform_anchor},
     {"mcdc_base64", test_mcdc_base64},
     {"mcdc_tlv", test_mcdc_tlv},
     {"mcdc_policy", test_mcdc_policy},
@@ -93,6 +135,7 @@ static const test_case tests[] = {
     {"fault_tpm", test_fault_tpm},
     {"fault_store", test_fault_store},
     {"fault_machine", test_fault_machine},
+    {"fault_check", test_fault_check},
 };
 
 int main(int argc, char **argv) {
@@ -100,6 +143,10 @@ int main(int argc, char **argv) {
     int ran = 0;
     const char *filter = argc > 1 ? argv[1] : NULL;
 
+#if !defined(_WIN32)
+    /* Keep test anchor records out of the developer's real config dir. */
+    setenv("XDG_CONFIG_HOME", "/tmp/nodelock-test-config", 1);
+#endif
     if (nl_init() != NL_OK) {
         fprintf(stderr, "nl_init failed\n");
         return 2;

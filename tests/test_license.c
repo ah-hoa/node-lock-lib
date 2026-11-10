@@ -635,6 +635,7 @@ void test_license_check_store(void) {
     nl_license_info info;
     nl_store *store = NULL;
     char text[NL_MAX_TEXT_BYTES];
+    char crl_hint_path[1200];
     size_t text_len = 0;
     char *path = nl_test_temp_path("mcdc-check-license.txt");
 
@@ -670,11 +671,15 @@ void test_license_check_store(void) {
                  NL_OK);
     make_opts(&opts, &key, 0);
 
-    /* Start from a clean clock record for this product. */
+    /* Start from a clean clock record, anchor, and CRL pin. */
+    nl_test_anchor_clear(terms.product_id);
     CHECK_STATUS(nl_store_open(&store, terms.product_id), NL_OK);
     CHECK_STATUS(nl_store_clock_clear(store), NL_OK);
     nl_store_close(store);
     store = NULL;
+    nl_test_store_file_path(terms.product_id, "crl.bin", crl_hint_path,
+                            sizeof(crl_hint_path));
+    nl_test_remove(crl_hint_path);
 
     /* First check stores the high-water mark. */
     memset(&info, 0, sizeof(info));
@@ -683,29 +688,32 @@ void test_license_check_store(void) {
     CHECK_INT(info.store_available, 1);
     CHECK_INT(info.clock_rollback_detected, 0);
 
-    /* A backwards jump is only reported when strict mode is off. */
+    /* A backwards jump fails by default: strict handling needs no flag. */
     opts.flags = 0;
+    memset(&info, 0, sizeof(info));
+    CHECK_STATUS(nl_check(text, &opts, 1700000005, &info),
+                 NL_E_CLOCK_ROLLBACK);
+
+    /* Opting out of rollback enforcement lets the check proceed using the
+     * stored high-water mark and reports what happened. */
+    opts.flags = NL_VERIFY_FLAG_IGNORE_CLOCK_ROLLBACK;
     memset(&info, 0, sizeof(info));
     CHECK_STATUS(nl_check(text, &opts, 1700000005, &info), NL_OK);
     CHECK_INT(info.clock_rollback_detected, 1);
     CHECK_INT(info.store_available, 1);
 
-    /* A backwards jump is fatal in strict mode. */
-    opts.flags = NL_VERIFY_FLAG_STRICT_CLOCK;
-    CHECK_STATUS(nl_check(text, &opts, 1700000005, &info),
-                 NL_E_CLOCK_ROLLBACK);
-
-    /* Opting out of rollback enforcement lets the check proceed using the
-     * stored high-water mark. */
-    opts.flags =
-        NL_VERIFY_FLAG_STRICT_CLOCK | NL_VERIFY_FLAG_IGNORE_CLOCK_ROLLBACK;
-    CHECK_STATUS(nl_check(text, &opts, 1700000005, &info), NL_OK);
-
     /* A tolerance wide enough to cover the delta also suppresses rollback. */
-    opts.flags = NL_VERIFY_FLAG_STRICT_CLOCK;
+    opts.flags = 0;
     opts.clock_rollback_tolerance = 100;
     CHECK_STATUS(nl_check(text, &opts, 1700000005, &info), NL_OK);
+    CHECK_INT(info.clock_rollback_detected, 0);
     opts.clock_rollback_tolerance = 0;
+
+    /* The deprecated strict flag stays accepted: on its own it changes
+     * nothing because strict handling is already the default. */
+    opts.flags = NL_VERIFY_FLAG_STRICT_CLOCK | NL_VERIFY_FLAG_IGNORE_CLOCK_ROLLBACK;
+    CHECK_STATUS(nl_check(text, &opts, 1700000005, &info), NL_OK);
+    opts.flags = 0;
 
     /* The file-input path uses the same store logic. */
     opts.flags = 0;
@@ -761,6 +769,439 @@ void test_license_check_store(void) {
     CHECK_STATUS(nl_store_open(&store, terms.product_id), NL_OK);
     CHECK_STATUS(nl_store_clock_clear(store), NL_OK);
     nl_store_close(store);
+    nl_test_anchor_clear(terms.product_id);
+    nl_test_remove(crl_hint_path);
+
+    nl_keypair_free(&keypair);
+    nl_machine_release(&machine);
+}
+
+void test_license_tamper(void) {
+    nl_keypair keypair;
+    nl_key key;
+    nl_machine machine;
+    nl_node_request request;
+    nl_issue_terms terms;
+    nl_verify_options opts;
+    nl_license_info info;
+    nl_store *store = NULL;
+    char text[NL_MAX_TEXT_BYTES];
+    size_t text_len = 0;
+    char clock_file[1200];
+    const char *app = "nl-tamper-test";
+
+#if defined(_WIN32)
+    {
+        const char *base = getenv("TEMP");
+        if (base == NULL || base[0] == '\0') {
+            base = ".";
+        }
+        _putenv_s("ProgramData", base);
+    }
+#else
+    {
+        const char *base = getenv("TMPDIR");
+        if (base == NULL || base[0] == '\0') {
+            base = "/tmp";
+        }
+        setenv("XDG_DATA_HOME", base, 1);
+    }
+#endif
+
+    nl_test_anchor_clear(app);
+    CHECK_STATUS(nl_keypair_generate(&keypair, 224), NL_OK);
+    CHECK_STATUS(nl_keypair_public(&keypair, &key), NL_OK);
+    CHECK_STATUS(nl_machine_collect(&machine, 0), NL_OK);
+    nl_test_make_request(&machine, &request);
+    nl_test_default_terms(&terms, app, NULL, 0);
+    terms.license_id = "TAMPER-1";
+    CHECK_STATUS(nl_issue_to_text(&keypair, &request, &terms, text,
+                                  sizeof(text), &text_len),
+                 NL_OK);
+    make_opts(&opts, &key, 0);
+
+    /* Establish a first (successful) high-water mark. */
+    memset(&info, 0, sizeof(info));
+    CHECK_STATUS(nl_check(text, &opts, 1700000010, &info), NL_OK);
+    CHECK_INT(info.node_matched, 1);
+
+    /* Quietly moving the anchor above the store record is tampering: the
+     * anchored read wins but reports the inconsistency, and strict clock
+     * handling turns that into NL_E_TAMPERED. */
+    CHECK_STATUS(nl_platform_anchor_write(app, "TAMPER-1", 1800000000), NL_OK);
+    memset(&info, 0, sizeof(info));
+    CHECK_STATUS(nl_check(text, &opts, 1700000010, &info), NL_E_TAMPERED);
+
+    /* Opting out reports instead of failing. */
+    opts.flags = NL_VERIFY_FLAG_IGNORE_CLOCK_ROLLBACK;
+    memset(&info, 0, sizeof(info));
+    CHECK_STATUS(nl_check(text, &opts, 1700000010, &info), NL_OK);
+    CHECK_INT(info.clock_rollback_detected, 1);
+    opts.flags = 0;
+
+    /* A primary clock record that fails authentication (with no anchor
+     * value) is a clean miss to a tampered record. */
+    nl_test_anchor_clear(app);
+    nl_test_store_file_path(app, "clock.bin", clock_file, sizeof(clock_file));
+    CHECK_STATUS(nl_platform_write_file(clock_file, (const uint8_t *)"junk", 4),
+                 NL_OK);
+    memset(&info, 0, sizeof(info));
+    CHECK_STATUS(nl_check(text, &opts, 1700000010, &info), NL_E_TAMPERED);
+
+    /* Restore a clean state for the remaining stores. */
+    CHECK_STATUS(nl_store_open(&store, app), NL_OK);
+    CHECK_STATUS(nl_store_clock_clear(store), NL_OK);
+    nl_store_close(store);
+    nl_test_anchor_clear(app);
+
+    nl_keypair_free(&keypair);
+    nl_machine_release(&machine);
+}
+
+static void make_opts_full(nl_verify_options *opts, const nl_key *key,
+                           const char *product, const uint8_t *key_hash,
+                           uint32_t flags) {
+    memset(opts, 0, sizeof(*opts));
+    opts->struct_size = sizeof(*opts);
+    opts->keys = key;
+    opts->key_count = key == NULL ? 0 : 1;
+    opts->flags = flags;
+    opts->clock_skew_seconds = 0;
+    opts->clock_rollback_tolerance = 0;
+    opts->expected_product_id = product;
+    opts->expected_key_hash = key_hash;
+}
+
+void test_license_product_pin(void) {
+    license_fixture f;
+    nl_verify_options opts;
+    nl_license *license = NULL;
+    nl_license_info info;
+    uint8_t hash[NL_HASH_BYTES];
+    uint8_t wrong[NL_HASH_BYTES];
+
+    fixture_init(&f);
+    CHECK_STATUS(nl_key_fingerprint(f.key.public_key, hash), NL_OK);
+    memset(wrong, 0, sizeof(wrong));
+
+    /* Product pinning happens in the checker, not the parser. */
+    make_opts_full(&opts, &f.key, "demo-product", NULL, 0);
+    CHECK_STATUS(nl_license_parse(f.text, f.text_len, &opts, &license), NL_OK);
+    CHECK_STATUS(nl_license_check(license, &f.machine, 1700003601, &opts,
+                                  &info),
+                 NL_OK);
+
+    opts.expected_product_id = "other-product";
+    CHECK_STATUS(nl_license_check(license, &f.machine, 1700003601, &opts,
+                                  &info),
+                 NL_E_PRODUCT_MISMATCH);
+    nl_license_free(license);
+    license = NULL;
+
+    /* Key pinning happens at parse time. */
+    make_opts_full(&opts, &f.key, NULL, hash, 0);
+    CHECK_STATUS(nl_license_parse(f.text, f.text_len, &opts, &license), NL_OK);
+    nl_license_free(license);
+    license = NULL;
+
+    make_opts_full(&opts, &f.key, NULL, wrong, 0);
+    CHECK_STATUS(nl_license_parse(f.text, f.text_len, &opts, &license),
+                 NL_E_KEY_MISMATCH);
+    CHECK(license == NULL);
+
+    /* A pinned hash also applies to the binary representation. */
+    make_opts_full(&opts, &f.key, NULL, hash, 0);
+    CHECK_STATUS(nl_license_parse(f.binary, f.binary_len, &opts, &license),
+                 NL_OK);
+    nl_license_free(license);
+    license = NULL;
+
+    make_opts_full(&opts, &f.key, NULL, wrong, 0);
+    CHECK_STATUS(nl_license_parse(f.binary, f.binary_len, &opts, &license),
+                 NL_E_KEY_MISMATCH);
+    CHECK(license == NULL);
+    fixture_free(&f);
+}
+
+void test_license_opts(void) {
+    license_fixture f;
+    nl_verify_options opts;
+    nl_license *license = NULL;
+
+    fixture_init(&f);
+
+    /* Wrong struct size is rejected before anything else. */
+    make_opts(&opts, &f.key, 0);
+    opts.struct_size = (uint32_t)sizeof(nl_verify_options) - 1u;
+    CHECK_STATUS(nl_license_parse(f.text, f.text_len, &opts, &license),
+                 NL_E_INVALID_ARGUMENT);
+    CHECK(license == NULL);
+
+    /* Unknown flag bits are rejected. */
+    make_opts(&opts, &f.key, 0x8000u);
+    CHECK_STATUS(nl_license_parse(f.text, f.text_len, &opts, &license),
+                 NL_E_INVALID_ARGUMENT);
+
+    /* Negative tolerances are rejected. */
+    make_opts(&opts, &f.key, 0);
+    opts.clock_skew_seconds = -1;
+    CHECK_STATUS(nl_license_parse(f.text, f.text_len, &opts, &license),
+                 NL_E_INVALID_ARGUMENT);
+    opts.clock_skew_seconds = 0;
+    opts.clock_rollback_tolerance = -5;
+    CHECK_STATUS(nl_license_parse(f.text, f.text_len, &opts, &license),
+                 NL_E_INVALID_ARGUMENT);
+
+    /* Every known flag is accepted, including the deprecated one. */
+    make_opts(&opts, &f.key, NL_VERIFY_FLAGS_KNOWN);
+    CHECK_STATUS(nl_license_parse(f.text, f.text_len, &opts, &license), NL_OK);
+    CHECK(license != NULL);
+    nl_license_free(license);
+
+    /* crl_data/crl_len must be paired. */
+    make_opts(&opts, &f.key, 0);
+    opts.crl_len = 4;
+    CHECK_STATUS(nl_license_parse(f.text, f.text_len, &opts, &license),
+                 NL_E_INVALID_ARGUMENT);
+    opts.crl_data = (const uint8_t *)"x";
+    opts.crl_len = 0;
+    CHECK_STATUS(nl_license_parse(f.text, f.text_len, &opts, &license),
+                 NL_E_INVALID_ARGUMENT);
+    opts.crl_data = NULL;
+    opts.crl_len = 0;
+    CHECK_STATUS(nl_license_parse(f.text, f.text_len, &opts, &license), NL_OK);
+    nl_license_free(license);
+
+    fixture_free(&f);
+}
+
+void test_license_strong(void) {
+    nl_keypair keypair;
+    nl_key key;
+    nl_machine full;
+    nl_machine weak_only;
+    nl_node_request request;
+    nl_issue_terms terms;
+    nl_verify_options opts;
+    nl_license *license = NULL;
+    nl_license_info info;
+    char text[NL_MAX_TEXT_BYTES];
+    size_t text_len = 0;
+
+    CHECK_STATUS(nl_keypair_generate(&keypair, 71), NL_OK);
+    CHECK_STATUS(nl_keypair_public(&keypair, &key), NL_OK);
+    nl_test_make_machine_ex(&full, "machine-A", "uuid-B", "cpu-S");
+    nl_test_make_machine_ex(&weak_only, NULL, NULL, "cpu-S");
+
+    /* The issuer rejects a strong-required license bound to a request with
+     * no strong component: it could never verify. */
+    nl_test_make_request(&weak_only, &request);
+    nl_test_default_terms(&terms, "demo-product", NULL, 0);
+    terms.policy = NL_FP_POLICY_ANY;
+    terms.strong_required = 1;
+    CHECK_STATUS(nl_issue_to_text(&keypair, &request, &terms, text,
+                                  sizeof(text), &text_len),
+                 NL_E_INVALID_ARGUMENT);
+
+    /* A weak-only license still verifies when strong parts are not
+     * demanded (matched_strong reports zero). */
+    terms.strong_required = 0;
+    terms.license_id = "LIC-WEAK-ONLY";
+    CHECK_STATUS(nl_issue_to_text(&keypair, &request, &terms, text,
+                                  sizeof(text), &text_len),
+                 NL_OK);
+    make_opts(&opts, &key, 0);
+    memset(&info, 0, sizeof(info));
+    CHECK_STATUS(nl_license_parse(text, text_len, &opts, &license), NL_OK);
+    CHECK_STATUS(nl_license_check(license, &full, 1700000001, &opts, &info),
+                 NL_OK);
+    CHECK_INT(info.node_matched, 1);
+    CHECK_INT(info.matched_strong, 0);
+    CHECK_INT(info.strong_required, 0);
+    nl_license_free(license);
+    license = NULL;
+
+    /* The same weak license plus a strong component demand cannot pass on
+     * the weak machine: the vendor re-issues against a strong part. */
+    nl_test_make_request(&full, &request);
+    terms.license_id = "LIC-STRONG-1";
+    terms.strong_required = 1;
+    CHECK_STATUS(nl_issue_to_text(&keypair, &request, &terms, text,
+                                  sizeof(text), &text_len),
+                 NL_OK);
+    CHECK_STATUS(nl_license_parse(text, text_len, &opts, &license), NL_OK);
+    memset(&info, 0, sizeof(info));
+    CHECK_STATUS(nl_license_check(license, &weak_only, 1700000001, &opts,
+                                  &info),
+                 NL_E_NODE_MISMATCH);
+    CHECK_STATUS(nl_license_check(license, &full, 1700000001, &opts, &info),
+                 NL_OK);
+    CHECK_INT(info.strong_required, 1);
+    CHECK_INT(info.matched_strong, 2);
+    CHECK_INT(info.matched_parts, 3);
+    nl_license_free(license);
+
+    nl_keypair_free(&keypair);
+    nl_machine_release(&full);
+}
+
+void test_license_vm_direction(void) {
+    license_fixture f;
+    nl_machine physical;
+    nl_machine vm;
+    nl_verify_options opts;
+    nl_license *license = NULL;
+
+    fixture_init(&f);
+    nl_test_make_machine(&physical);
+    nl_test_make_machine(&vm);
+    physical.is_virtual_machine = 0;
+    vm.is_virtual_machine = 1;
+
+    /* The license was issued on a VM (the request recorded VM state). */
+    nl_test_make_request(&vm, &f.request);
+    CHECK_STATUS(nl_test_issue(&f.keypair, &f.request, &f.terms, f.text,
+                               sizeof(f.text), &f.text_len, &f.binary,
+                               &f.binary_len),
+                 NL_OK);
+    make_opts(&opts, &f.key, 0);
+    CHECK_STATUS(nl_license_parse(f.text, f.text_len, &opts, &license), NL_OK);
+
+    /* Same direction: fine either way. */
+    CHECK_STATUS(nl_license_check(license, &vm, 1700000001, &opts, NULL),
+                 NL_OK);
+
+    /* VM -> physical now fails in both directions by default. */
+    CHECK_STATUS(nl_license_check(license, &physical, 1700000001, &opts, NULL),
+                 NL_E_NODE_MISMATCH);
+
+    /* Opting in relaxes exactly that rule. */
+    opts.flags = NL_VERIFY_FLAG_ALLOW_VM_CHANGE;
+    CHECK_STATUS(nl_license_check(license, &physical, 1700000001, &opts, NULL),
+                 NL_OK);
+
+    nl_license_free(license);
+    fixture_free(&f);
+}
+
+void test_license_crl_rollback(void) {
+    nl_keypair keypair;
+    nl_key key;
+    nl_machine machine;
+    nl_node_request request;
+    nl_issue_terms terms;
+    nl_verify_options opts;
+    nl_license_info info;
+    nl_store *store = NULL;
+    char text[NL_MAX_TEXT_BYTES];
+    size_t text_len = 0;
+    char crl_old[1024];
+    size_t crl_old_len = 0;
+    char crl_new[1024];
+    size_t crl_new_len = 0;
+    char crl_newer[1024];
+    size_t crl_newer_len = 0;
+    const char *revoked_ids[1] = {"CRLOTHER-1"};
+    char crl_path[1200];
+
+#if defined(_WIN32)
+    {
+        const char *base = getenv("TEMP");
+        if (base == NULL || base[0] == '\0') {
+            base = ".";
+        }
+        _putenv_s("ProgramData", base);
+    }
+#else
+    {
+        const char *base = getenv("TMPDIR");
+        if (base == NULL || base[0] == '\0') {
+            base = "/tmp";
+        }
+        setenv("XDG_DATA_HOME", base, 1);
+    }
+#endif
+
+    nl_test_anchor_clear("nl-crl-pin");
+    CHECK_STATUS(nl_keypair_generate(&keypair, 223), NL_OK);
+    CHECK_STATUS(nl_keypair_public(&keypair, &key), NL_OK);
+    CHECK_STATUS(nl_machine_collect(&machine, 0), NL_OK);
+    nl_test_make_request(&machine, &request);
+    nl_test_default_terms(&terms, "nl-crl-pin", NULL, 0);
+    terms.license_id = "CRLPIN-1";
+    CHECK_STATUS(nl_issue_to_text(&keypair, &request, &terms, text,
+                                  sizeof(text), &text_len),
+                 NL_OK);
+    CHECK_STATUS(nl_crl_issue(&keypair, revoked_ids, 1, 1699000000,
+                              1900000000, crl_old, sizeof(crl_old),
+                              &crl_old_len),
+                 NL_OK);
+    CHECK_STATUS(nl_crl_issue(&keypair, revoked_ids, 1, 1700000000,
+                              1900000000, crl_new, sizeof(crl_new),
+                              &crl_new_len),
+                 NL_OK);
+
+    CHECK_STATUS(nl_store_open(&store, terms.product_id), NL_OK);
+    CHECK_STATUS(nl_store_clock_clear(store), NL_OK);
+    nl_store_close(store);
+    store = NULL;
+    nl_test_store_file_path(terms.product_id, "crl.bin", crl_path,
+                            sizeof(crl_path));
+    nl_test_remove(crl_path);
+
+    make_opts(&opts, &key, 0);
+    opts.expected_product_id = terms.product_id;
+
+    /* A pinned product mismatch dies before the store is even opened. */
+    {
+        nl_verify_options wrong = opts;
+        wrong.expected_product_id = "nl-other-product";
+        memset(&info, 0, sizeof(info));
+        CHECK_STATUS(nl_check(text, &wrong, 1700000010, &info),
+                     NL_E_PRODUCT_MISMATCH);
+        CHECK_INT(info.store_available, 0);
+    }
+
+    /* The newer CRL is accepted and becomes the freshness pin. */
+    opts.crl_data = (const uint8_t *)crl_new;
+    opts.crl_len = crl_new_len;
+    memset(&info, 0, sizeof(info));
+    CHECK_STATUS(nl_check(text, &opts, 1700000010, &info), NL_OK);
+    CHECK_INT(info.node_matched, 1);
+    CHECK_INT(info.store_available, 1);
+
+    /* Rolling back to the older CRL is refused even though it is signed
+     * correctly and unexpired. */
+    opts.crl_data = (const uint8_t *)crl_old;
+    opts.crl_len = crl_old_len;
+    memset(&info, 0, sizeof(info));
+    CHECK_STATUS(nl_check(text, &opts, 1700000010, &info), NL_E_CRL_ROLLBACK);
+
+    /* The pinned CRL keeps working. */
+    opts.crl_data = (const uint8_t *)crl_new;
+    opts.crl_len = crl_new_len;
+    CHECK_STATUS(nl_check(text, &opts, 1700000010, &info), NL_OK);
+
+    /* Bumping to an even newer CRL moves the pin forward. */
+    CHECK_STATUS(nl_crl_issue(&keypair, revoked_ids, 1, 1700000100,
+                              1900000000, crl_newer, sizeof(crl_newer),
+                              &crl_newer_len),
+                 NL_OK);
+    opts.crl_data = (const uint8_t *)crl_newer;
+    opts.crl_len = crl_newer_len;
+    CHECK_STATUS(nl_check(text, &opts, 1700000100, &info), NL_OK);
+
+    /* Without a CRL the pin is simply not consulted. */
+    opts.crl_data = NULL;
+    opts.crl_len = 0;
+    opts.expected_product_id = NULL;
+    CHECK_STATUS(nl_check(text, &opts, 1700000100, &info), NL_OK);
+
+    CHECK_STATUS(nl_store_open(&store, terms.product_id), NL_OK);
+    CHECK_STATUS(nl_store_clock_clear(store), NL_OK);
+    nl_store_close(store);
+    nl_test_anchor_clear(terms.product_id);
+    nl_test_remove(crl_path);
 
     nl_keypair_free(&keypair);
     nl_machine_release(&machine);

@@ -392,10 +392,10 @@ void test_mcdc_fingerprint_more(void) {
                                                 license.node.fingerprint),
                      NL_OK);
     }
-    CHECK_INT(nl_fp_match(&license, &machine, &matched, &is_composite), 1);
+    CHECK_INT(nl_fp_match(&license, &machine, &matched, &is_composite, NULL), 1);
     CHECK_INT(is_composite, 1);
     /* All parts hidden: composite computation fails and nothing matches. */
-    CHECK_INT(nl_fp_match(&license, &broken, &matched, &is_composite), 0);
+    CHECK_INT(nl_fp_match(&license, &broken, &matched, &is_composite, NULL), 0);
     CHECK_INT(matched, 0);
     CHECK_INT(is_composite, 0);
 }

@@ -93,6 +93,7 @@ void test_store_clock(void) {
     uint8_t bad[16];
 
     store_env_begin();
+    nl_test_anchor_clear("nl-store-clock-test");
     CHECK_STATUS(nl_store_open(&store, "nl-store-clock-test"), NL_OK);
     CHECK(store != NULL);
 
@@ -124,8 +125,11 @@ void test_store_clock(void) {
         CHECK_STATUS(nl_store_clock_write(store, id, 1), NL_E_INVALID_ARGUMENT);
     }
 
-    /* Corrupt clock files are reported as malformed rather than ignored. */
+    /* Corrupt clock files are reported as malformed rather than ignored.
+     * The anchor from the writes above is removed first: a surviving anchor
+     * would legitimately override the damaged primary record. */
     derive_clock_path(nl_store_path(store), clock_path, sizeof(clock_path));
+    nl_test_anchor_clear("nl-store-clock-test");
     CHECK_STATUS(nl_platform_write_file(clock_path, (const uint8_t *)"junk", 4),
                  NL_OK);
     CHECK_STATUS(nl_store_clock_read(store, "lic-a", &seen), NL_E_MALFORMED);
@@ -254,6 +258,7 @@ void test_store_clock_malformed(void) {
     const char *app = "nl-store-clock-mcdc";
 
     store_env_begin();
+    nl_test_anchor_clear("nl-store-clock-mcdc");
     CHECK_STATUS(nl_store_open(&store, app), NL_OK);
     if (store == NULL) {
         return;
@@ -315,4 +320,148 @@ void test_store_clock_malformed(void) {
 
     CHECK_STATUS(nl_store_clock_clear(store), NL_OK);
     nl_store_close(store);
+}
+
+void test_store_anchor(void) {
+    nl_store *store = NULL;
+    int64_t seen = 0;
+    int tampered = -1;
+    char clock_path[1200];
+    const char *app = "nl-store-anchor-test";
+
+    store_env_begin();
+    nl_test_anchor_clear(app);
+    CHECK_STATUS(nl_store_open(&store, app), NL_OK);
+    if (store == NULL) {
+        return;
+    }
+    derive_clock_path(nl_store_path(store), clock_path, sizeof(clock_path));
+
+    /* Nothing anywhere: not found. */
+    CHECK_STATUS(nl_store_clock_read_ex(store, "lic-x", &seen, &tampered),
+                 NL_E_NOT_FOUND);
+    CHECK_INT(tampered, 0);
+
+    /* A normal write is not tampered. */
+    CHECK_STATUS(nl_store_clock_write(store, "lic-x", 100), NL_OK);
+    CHECK_STATUS(nl_store_clock_read_ex(store, "lic-x", &seen, &tampered),
+                 NL_OK);
+    CHECK_INT(seen, 100);
+    CHECK_INT(tampered, 0);
+
+    /* An anchor above the primary record means the protected store was
+     * rolled back: the anchor wins and the inconsistency is reported. */
+    CHECK_STATUS(nl_platform_anchor_write(app, "lic-x", 200), NL_OK);
+    CHECK_STATUS(nl_store_clock_read_ex(store, "lic-x", &seen, &tampered),
+                 NL_OK);
+    CHECK_INT(seen, 200);
+    CHECK_INT(tampered, 1);
+    CHECK_STATUS(nl_store_clock_read(store, "lic-x", &seen), NL_OK);
+    CHECK_INT(seen, 200);
+
+    /* Damage to the primary record cannot lower the effective value while
+     * the anchor survives. */
+    CHECK_STATUS(nl_platform_write_file(clock_path, (const uint8_t *)"junk", 4),
+                 NL_OK);
+    CHECK_STATUS(nl_store_clock_read_ex(store, "lic-x", &seen, &tampered),
+                 NL_OK);
+    CHECK_INT(seen, 200);
+    CHECK_INT(tampered, 1);
+
+    /* With no anchor either, the damaged record is an error. */
+    nl_test_anchor_clear(app);
+    CHECK_STATUS(nl_store_clock_read(store, "lic-x", &seen), NL_E_MALFORMED);
+    CHECK_STATUS(nl_store_clock_read_ex(store, "lic-x", &seen, &tampered),
+                 NL_E_MALFORMED);
+
+    /* A benign deletion (fresh install) falls back to the anchor silently. */
+    nl_test_remove(clock_path);
+    CHECK_STATUS(nl_platform_anchor_write(app, "lic-z", 50), NL_OK);
+    CHECK_STATUS(nl_store_clock_read_ex(store, "lic-z", &seen, &tampered),
+                 NL_OK);
+    CHECK_INT(seen, 50);
+    CHECK_INT(tampered, 0);
+
+    /* Guards. */
+    CHECK_STATUS(nl_store_clock_read_ex(NULL, "id", &seen, &tampered),
+                 NL_E_INVALID_ARGUMENT);
+    CHECK_STATUS(nl_store_clock_read_ex(store, NULL, &seen, &tampered),
+                 NL_E_INVALID_ARGUMENT);
+    CHECK_STATUS(nl_store_clock_read_ex(store, "id", NULL, &tampered),
+                 NL_E_INVALID_ARGUMENT);
+    CHECK_STATUS(nl_store_clock_read_ex(store, "id", &seen, NULL),
+                 NL_E_NOT_FOUND);
+
+    CHECK_STATUS(nl_store_clock_clear(store), NL_OK);
+    nl_store_close(store);
+    nl_test_anchor_clear(app);
+}
+
+void test_store_crl_pin(void) {
+    nl_store *store = NULL;
+    int64_t value = 0;
+    int found = -1;
+    char crl_file[1200];
+    const char *app = "nl-store-crl-pin";
+
+    store_env_begin();
+    nl_test_anchor_clear(app);
+    CHECK_STATUS(nl_store_open(&store, app), NL_OK);
+    if (store == NULL) {
+        return;
+    }
+    nl_test_store_file_path(app, "crl.bin", crl_file, sizeof(crl_file));
+    nl_test_remove(crl_file);
+
+    /* Nothing recorded yet. */
+    CHECK_STATUS(nl_store_crl_pin_read(store, &value, &found), NL_E_NOT_FOUND);
+    CHECK_INT(found, 0);
+
+    /* Guards. */
+    CHECK_STATUS(nl_store_crl_pin_read(NULL, &value, &found),
+                 NL_E_INVALID_ARGUMENT);
+    CHECK_STATUS(nl_store_crl_pin_read(store, NULL, &found),
+                 NL_E_INVALID_ARGUMENT);
+    CHECK_STATUS(nl_store_crl_pin_read(store, &value, NULL),
+                 NL_E_INVALID_ARGUMENT);
+    CHECK_STATUS(nl_store_crl_pin_write(NULL, 100u),
+                 NL_E_INVALID_ARGUMENT);
+    CHECK_STATUS(nl_store_crl_pin_write(store, 0), NL_E_INVALID_ARGUMENT);
+    CHECK_STATUS(nl_store_crl_pin_write(store, -1), NL_E_INVALID_ARGUMENT);
+
+    /* A fresh pin round-trips and protects itself with an anchor. */
+    CHECK_STATUS(nl_store_crl_pin_write(store, 1700000000), NL_OK);
+    CHECK_STATUS(nl_store_crl_pin_read(store, &value, &found), NL_OK);
+    CHECK_INT(found, 1);
+    CHECK_INT(value, 1700000000);
+
+    /* Damaging the protected record cannot lower the value: a real anchor
+     * record survives and keeps the freshness floor. */
+    CHECK_STATUS(nl_platform_write_file(crl_file, (const uint8_t *)"junk", 4),
+                 NL_OK);
+    CHECK_STATUS(nl_store_crl_pin_read(store, &value, &found), NL_OK);
+    CHECK_INT(found, 1);
+    CHECK_INT(value, 1700000000);
+
+    /* With the anchor gone as well the pin is a clean miss. */
+    nl_test_anchor_clear(app);
+    CHECK_STATUS(nl_store_crl_pin_read(store, &value, &found), NL_E_NOT_FOUND);
+    CHECK_INT(found, 0);
+
+    /* An anchor-only pin (fresh store, wiped directory) still holds. */
+    CHECK_STATUS(nl_platform_anchor_write(app, "_crl", 1698888888), NL_OK);
+    CHECK_STATUS(nl_store_crl_pin_read(store, &value, &found), NL_OK);
+    CHECK_INT(found, 1);
+    CHECK_INT(value, 1698888888);
+
+    /* Rewriting the pin moves both sources up. */
+    CHECK_STATUS(nl_store_crl_pin_write(store, 1700000001), NL_OK);
+    CHECK_STATUS(nl_store_crl_pin_read(store, &value, &found), NL_OK);
+    CHECK_INT(found, 1);
+    CHECK_INT(value, 1700000001);
+
+    CHECK_STATUS(nl_store_clock_clear(store), NL_OK);
+    nl_store_close(store);
+    nl_test_anchor_clear(app);
+    nl_test_remove(crl_file);
 }

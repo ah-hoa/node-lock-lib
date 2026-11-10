@@ -494,6 +494,7 @@ void test_fault_store(void) {
 
     fi_env_begin();
     nl_fi_reset();
+    nl_test_anchor_clear("nl-fi-store-test");
     CHECK_STATUS(nl_store_open(&store, "nl-fi-store-test"), NL_OK);
     CHECK(store != NULL);
     fi_clock_path(nl_store_path(store), clock, sizeof(clock));
@@ -510,7 +511,9 @@ void test_fault_store(void) {
     file = NULL;
 
     /* Unseal failure is reported; seal failure falls back to the platform
-     * protection method and keeps working. */
+     * protection method and keeps working.  The anchor record from the
+     * write above is removed first so the failure is not papered over. */
+    nl_test_anchor_clear("nl-fi-store-test");
     nl_fi_fail_once(NL_FI_TPM_UNSEAL, 0);
     CHECK_STATUS(nl_store_clock_read(store, "lic-a", &seen), NL_E_TPM);
     nl_fi_fail_once(NL_FI_TPM_SEAL, 0);
@@ -522,7 +525,9 @@ void test_fault_store(void) {
     CHECK_STATUS(nl_store_clock_read(store, "lic-a", &seen), NL_OK);
     CHECK_INT(seen, 789);
 
-    /* Clock file I/O faults. */
+    /* Clock file I/O faults.  The anchor is removed so a damaged primary
+     * record is reported instead of silently overridden. */
+    nl_test_anchor_clear("nl-fi-store-test");
     nl_fi_path_filter(clock);
     nl_fi_fail_once(NL_FI_OPEN, 0);
     CHECK_STATUS(nl_store_clock_read(store, "lic-a", &seen), NL_E_IO);
@@ -588,6 +593,8 @@ void test_fault_machine(void) {
 #ifndef _WIN32
     nl_machine machine;
     char big[400];
+    char cpu_big[512];
+    char cpu_fill[420];
 
     nl_fi_reset();
     nl_fi_set_tpm_available(0);
@@ -649,6 +656,141 @@ void test_fault_machine(void) {
     CHECK_INT(machine.part_count, 1);
     CHECK_INT(strlen(machine.parts[0].value), NL_MAX_PART_VALUE - 1);
 
+    /* Small-file reader trim legs: CR, tab, and empty-file tails. */
+    nl_fi_clear_files();
+    CHECK_INT(nl_fi_add_file("/etc/machine-id", "machine-cr\r\n",
+                             strlen("machine-cr\r\n")),
+              0);
+    CHECK_INT(nl_fi_add_file("/sys/class/dmi/id/product_uuid", "\t", 1), 0);
+    CHECK_INT(nl_fi_add_file_error("/proc/cpuinfo", NL_E_IO), 0);
+    nl_fi_set_tpm_available(0);
+    memset(&machine, 0, sizeof(machine));
+    CHECK_STATUS(nl_machine_collect(&machine, NL_MACHINE_FLAG_SKIP_TPM), NL_OK);
+    CHECK_INT(machine.part_count, 1);
+    CHECK(strcmp(machine.parts[0].name, "machine_id") == 0);
+    CHECK(strcmp(machine.parts[0].value, "machine-cr") == 0);
+
+    /* An empty machine-id file contributes nothing. */
+    nl_fi_clear_files();
+    CHECK_INT(nl_fi_add_file("/etc/machine-id", "", 0), 0);
+    CHECK_INT(nl_fi_add_file_error("/sys/class/dmi/id/product_uuid", NL_E_IO),
+              0);
+    CHECK_INT(nl_fi_add_file_error("/proc/cpuinfo", NL_E_IO), 0);
+    memset(&machine, 0, sizeof(machine));
+    CHECK_STATUS(nl_machine_collect(&machine, NL_MACHINE_FLAG_SKIP_TPM),
+                 NL_E_NOT_FOUND);
+    CHECK_INT(machine.part_count, 0);
+
+    /* cpuinfo legs: a tab directly after the colon is skipped. */
+    nl_fi_clear_files();
+    CHECK_INT(nl_fi_add_file("/etc/machine-id", "machine-abc \n", 13), 0);
+    CHECK_INT(nl_fi_add_file_error("/sys/class/dmi/id/product_uuid", NL_E_IO),
+              0);
+    CHECK_INT(nl_fi_add_file("/proc/cpuinfo",
+                             "processor\t: 0\nmodel name\t:\tTabbed Cpu\n",
+                             strlen("processor\t: 0\nmodel name\t:\tTabbed Cpu\n")),
+              0);
+    memset(&machine, 0, sizeof(machine));
+    CHECK_STATUS(nl_machine_collect(&machine, NL_MACHINE_FLAG_SKIP_TPM), NL_OK);
+    CHECK(strcmp(machine.parts[1].name, "cpu_id") == 0);
+    CHECK(strcmp(machine.parts[1].value, "Tabbed Cpu") == 0);
+
+    /* A carriage return ends the model name mid-value. */
+    nl_fi_clear_files();
+    CHECK_INT(nl_fi_add_file("/etc/machine-id", "machine-abc \n", 13), 0);
+    CHECK_INT(nl_fi_add_file_error("/sys/class/dmi/id/product_uuid", NL_E_IO),
+              0);
+    CHECK_INT(nl_fi_add_file("/proc/cpuinfo", "model name: A\rB\n",
+                             strlen("model name: A\rB\n")),
+              0);
+    memset(&machine, 0, sizeof(machine));
+    CHECK_STATUS(nl_machine_collect(&machine, NL_MACHINE_FLAG_SKIP_TPM), NL_OK);
+    CHECK(strcmp(machine.parts[1].value, "A") == 0);
+
+    /* A value ending without a newline is taken up to end of string. */
+    nl_fi_clear_files();
+    CHECK_INT(nl_fi_add_file("/etc/machine-id", "machine-abc \n", 13), 0);
+    CHECK_INT(nl_fi_add_file_error("/sys/class/dmi/id/product_uuid", NL_E_IO),
+              0);
+    CHECK_INT(nl_fi_add_file("/proc/cpuinfo", "model name: Ends Here",
+                             strlen("model name: Ends Here")),
+              0);
+    memset(&machine, 0, sizeof(machine));
+    CHECK_STATUS(nl_machine_collect(&machine, NL_MACHINE_FLAG_SKIP_TPM), NL_OK);
+    CHECK(strcmp(machine.parts[1].value, "Ends Here") == 0);
+
+    /* A value longer than the output buffer is clipped with no clipping
+     * artifacts. */
+    nl_fi_clear_files();
+    CHECK_INT(nl_fi_add_file("/etc/machine-id", "machine-abc \n", 13), 0);
+    CHECK_INT(nl_fi_add_file_error("/sys/class/dmi/id/product_uuid", NL_E_IO),
+              0);
+    cpu_big[0] = '\0';
+    strncat(cpu_big, "model name: ", sizeof(cpu_big) - 1u);
+    memset(cpu_fill, 'a', sizeof(cpu_fill) - 1u);
+    cpu_fill[sizeof(cpu_fill) - 1u] = '\0';
+    strncat(cpu_big, cpu_fill, sizeof(cpu_big) - strlen(cpu_big) - 1u);
+    CHECK_INT(nl_fi_add_file("/proc/cpuinfo", cpu_big, strlen(cpu_big)), 0);
+    memset(&machine, 0, sizeof(machine));
+    CHECK_STATUS(nl_machine_collect(&machine, NL_MACHINE_FLAG_SKIP_TPM), NL_OK);
+    CHECK_INT(strlen(machine.parts[1].value), NL_MAX_PART_VALUE - 1);
+
+    /* Runs of whitespace inside the name collapse to one space, including
+     * tab-separated words. */
+    nl_fi_clear_files();
+    CHECK_INT(nl_fi_add_file("/etc/machine-id", "machine-abc \n", 13), 0);
+    CHECK_INT(nl_fi_add_file_error("/sys/class/dmi/id/product_uuid", NL_E_IO),
+              0);
+    CHECK_INT(nl_fi_add_file("/proc/cpuinfo", "model name: A \t B\n",
+                             strlen("model name: A \t B\n")),
+              0);
+    memset(&machine, 0, sizeof(machine));
+    CHECK_STATUS(nl_machine_collect(&machine, NL_MACHINE_FLAG_SKIP_TPM), NL_OK);
+    CHECK(strcmp(machine.parts[1].value, "A B") == 0);
+
+    /* A trailing space is dropped from the extracted name. */
+    nl_fi_clear_files();
+    CHECK_INT(nl_fi_add_file("/etc/machine-id", "machine-abc \n", 13), 0);
+    CHECK_INT(nl_fi_add_file_error("/sys/class/dmi/id/product_uuid", NL_E_IO),
+              0);
+    CHECK_INT(nl_fi_add_file("/proc/cpuinfo", "model name: A \n",
+                             strlen("model name: A \n")),
+              0);
+    memset(&machine, 0, sizeof(machine));
+    CHECK_STATUS(nl_machine_collect(&machine, NL_MACHINE_FLAG_SKIP_TPM), NL_OK);
+    CHECK(strcmp(machine.parts[1].value, "A") == 0);
+
+    /* A model name made only of whitespace yields no cpu part. */
+    nl_fi_clear_files();
+    CHECK_INT(nl_fi_add_file("/etc/machine-id", "machine-abc \n", 13), 0);
+    CHECK_INT(nl_fi_add_file_error("/sys/class/dmi/id/product_uuid", NL_E_IO),
+              0);
+    CHECK_INT(nl_fi_add_file("/proc/cpuinfo", "model name: \n",
+                             strlen("model name: \n")),
+              0);
+    memset(&machine, 0, sizeof(machine));
+    CHECK_STATUS(nl_machine_collect(&machine, NL_MACHINE_FLAG_SKIP_TPM), NL_OK);
+    CHECK_INT(machine.part_count, 1);
+    CHECK(strcmp(machine.parts[0].name, "machine_id") == 0);
+
+    /* Virtual-machine detection also matches on the product name alone,
+     * with a clean sys_vendor. */
+    nl_fi_clear_files();
+    CHECK_INT(nl_fi_add_file("/etc/machine-id", "machine-abc \n", 13), 0);
+    CHECK_INT(nl_fi_add_file_error("/sys/class/dmi/id/product_uuid", NL_E_IO),
+              0);
+    CHECK_INT(nl_fi_add_file_error("/proc/cpuinfo", NL_E_IO), 0);
+    CHECK_INT(nl_fi_add_file("/sys/class/dmi/id/sys_vendor", "Acme",
+                             strlen("Acme")),
+              0);
+    CHECK_INT(nl_fi_add_file("/sys/class/dmi/id/product_name",
+                             "kvm platform",
+                             strlen("kvm platform")),
+              0);
+    memset(&machine, 0, sizeof(machine));
+    CHECK_STATUS(nl_machine_collect(&machine, NL_MACHINE_FLAG_SKIP_TPM), NL_OK);
+    CHECK_INT(machine.is_virtual_machine, 1);
+
     /* All machine sources failing yields NL_E_NOT_FOUND. */
     nl_fi_clear_files();
     CHECK_INT(nl_fi_add_file_error("/etc/machine-id", NL_E_IO), 0);
@@ -676,5 +818,67 @@ void test_fault_machine(void) {
 
     nl_fi_reset();
 #endif
+#endif
+}
+
+void test_fault_check(void) {
+#ifdef NODELOCK_FAULT_INJECTION
+    nl_keypair keypair;
+    nl_key key;
+    nl_machine machine;
+    nl_node_request request;
+    nl_issue_terms terms;
+    nl_verify_options opts;
+    nl_license_info info;
+    char text[NL_MAX_TEXT_BYTES];
+    size_t text_len = 0;
+    char clock_path[1200];
+    const char *app = "nl-fi-check-test";
+
+    fi_env_begin();
+    nl_fi_reset();
+    nl_test_anchor_clear(app);
+    CHECK_STATUS(nl_keypair_generate(&keypair, 225), NL_OK);
+    CHECK_STATUS(nl_keypair_public(&keypair, &key), NL_OK);
+    CHECK_STATUS(nl_machine_collect(&machine, 0), NL_OK);
+    nl_test_make_request(&machine, &request);
+    nl_test_default_terms(&terms, app, NULL, 0);
+    terms.license_id = "FI-CHECK-1";
+    CHECK_STATUS(nl_issue_to_text(&keypair, &request, &terms, text,
+                                  sizeof(text), &text_len),
+                 NL_OK);
+    memset(&opts, 0, sizeof(opts));
+    opts.struct_size = sizeof(opts);
+    opts.keys = &key;
+    opts.key_count = 1;
+    opts.clock_skew_seconds = 0;
+    opts.clock_rollback_tolerance = 0;
+
+    /* Baseline: the check succeeds and writes a high-water mark. */
+    memset(&info, 0, sizeof(info));
+    CHECK_STATUS(nl_check(text, &opts, 1700000010, &info), NL_OK);
+    CHECK_INT(info.node_matched, 1);
+    CHECK_INT(info.store_available, 1);
+
+    /* Failing the high-water-mark write fails the whole check: the clock
+     * protection must not silently degrade. */
+    nl_test_store_file_path(app, "clock.bin", clock_path, sizeof(clock_path));
+    nl_fi_path_filter(clock_path);
+    nl_fi_fail_once(NL_FI_WRITE, 0);
+    memset(&info, 0, sizeof(info));
+    CHECK_STATUS(nl_check(text, &opts, 1700000015, &info), NL_E_IO);
+
+    nl_fi_reset();
+    nl_test_anchor_clear(app);
+    {
+        nl_store *store = NULL;
+        CHECK_STATUS(nl_store_open(&store, app), NL_OK);
+        CHECK_STATUS(nl_store_clock_clear(store), NL_OK);
+        nl_store_close(store);
+    }
+
+    nl_keypair_free(&keypair);
+    nl_machine_release(&machine);
+    nl_fi_reset();
 #endif
 }

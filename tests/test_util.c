@@ -38,6 +38,36 @@ void nl_test_make_machine(nl_machine *machine) {
     nl_test_make_machine_ex(machine, "machine-aaa", "uuid-bbb", "cpu-ccc");
 }
 
+void nl_test_store_file_path(const char *app, const char *name, char *out,
+                             size_t cap) {
+    nl_store *store = NULL;
+    const char *license_file;
+    const char *slash;
+    size_t prefix;
+    size_t name_len;
+
+    if (nl_store_open(&store, app) != NL_OK || store == NULL) {
+        if (out != NULL && cap != 0) {
+            out[0] = '\0';
+        }
+        return;
+    }
+    license_file = nl_store_path(store);
+    slash = strrchr(license_file, '/');
+    if (strrchr(license_file, '\\') > slash) {
+        slash = strrchr(license_file, '\\');
+    }
+    prefix = slash == NULL ? 0u : (size_t)(slash - license_file) + 1u;
+    name_len = strlen(name);
+    if (prefix + name_len + 1u <= cap) {
+        memcpy(out, license_file, prefix);
+        memcpy(out + prefix, name, name_len + 1u);
+    } else if (cap != 0) {
+        out[0] = '\0';
+    }
+    nl_store_close(store);
+}
+
 void nl_test_make_request(const nl_machine *machine,
                           nl_node_request *request) {
     uint8_t salt[NL_SALT_BYTES];

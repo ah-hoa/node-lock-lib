@@ -80,6 +80,15 @@ nl_status nl_test_issue(const nl_keypair *keypair,
 char *nl_test_temp_path(const char *name);
 void nl_test_remove(const char *path);
 
+/* Fill @p out with the full path of @p name inside the store directory of
+ * @p app (i.e. the file the library's internal APIs use). */
+void nl_test_store_file_path(const char *app, const char *name, char *out,
+                             size_t cap);
+
+/* Remove the platform anchor record (registry/file) for an application so
+ * anchoring tests start from a clean state. Safe on any app name. */
+void nl_test_anchor_clear(const char *app_name);
+
 /* ------------------------------------------------------------------ */
 /* Test registry                                                      */
 /* ------------------------------------------------------------------ */
@@ -96,6 +105,7 @@ void test_license_encode_decode(void);
 
 void test_key_text(void);
 void test_public_key_file(void);
+void test_key_pin(void);
 
 void test_node_roundtrip(void);
 void test_node_rejects(void);
@@ -110,6 +120,12 @@ void test_license_formats(void);
 void test_license_vm(void);
 void test_license_crl(void);
 void test_license_check_store(void);
+void test_license_product_pin(void);
+void test_license_opts(void);
+void test_license_strong(void);
+void test_license_vm_direction(void);
+void test_license_crl_rollback(void);
+void test_license_tamper(void);
 
 void test_crl_roundtrip(void);
 void test_crl_growth(void);
@@ -125,10 +141,13 @@ void test_store_license(void);
 void test_store_clock(void);
 void test_store_errors(void);
 void test_store_clock_malformed(void);
+void test_store_anchor(void);
+void test_store_crl_pin(void);
 
 void test_platform_machine(void);
 void test_platform_files(void);
 void test_platform_protect(void);
+void test_platform_anchor(void);
 
 void test_mcdc_base64(void);
 void test_mcdc_tlv(void);
@@ -153,5 +172,6 @@ void test_fault_vfs(void);
 void test_fault_tpm(void);
 void test_fault_store(void);
 void test_fault_machine(void);
+void test_fault_check(void);
 
 #endif /* NODELOCK_TEST_H */

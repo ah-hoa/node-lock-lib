@@ -277,55 +277,55 @@ void test_mcdc_policy(void) {
     hidden.parts[1].present = 0;
 
     /* Argument guard legs. */
-    CHECK_INT(nl_fp_match(NULL, &machine, &matched, &composite), 0);
+    CHECK_INT(nl_fp_match(NULL, &machine, &matched, &composite, NULL), 0);
     CHECK_INT(matched, 0);
     CHECK_INT(composite, 0);
-    CHECK_INT(nl_fp_match(&license, NULL, &matched, &composite), 0);
-    CHECK_INT(nl_fp_match(&license, &machine, NULL, NULL), 1);
+    CHECK_INT(nl_fp_match(&license, NULL, &matched, &composite, NULL), 0);
+    CHECK_INT(nl_fp_match(&license, &machine, NULL, NULL, NULL), 1);
     license.node.part_count = 0;
-    CHECK_INT(nl_fp_match(&license, &machine, &matched, &composite), 0);
+    CHECK_INT(nl_fp_match(&license, &machine, &matched, &composite, NULL), 0);
     build_bound_license(&license, &machine, salt);
     machine.part_count = 0;
-    CHECK_INT(nl_fp_match(&license, &machine, &matched, &composite), 0);
+    CHECK_INT(nl_fp_match(&license, &machine, &matched, &composite, NULL), 0);
     machine = same;
 
     /* Composite match short-circuits the per-part loop. */
     license.node.policy = NL_FP_POLICY_STRICT;
     license.node.required_parts = 3;
-    CHECK_INT(nl_fp_match(&license, &same, &matched, &composite), 1);
+    CHECK_INT(nl_fp_match(&license, &same, &matched, &composite, NULL), 1);
     CHECK_INT(matched, 3);
     CHECK_INT(composite, 1);
 
     /* STRICT requires all recorded parts. */
-    CHECK_INT(nl_fp_match(&license, &two, &matched, &composite), 0);
+    CHECK_INT(nl_fp_match(&license, &two, &matched, &composite, NULL), 0);
     CHECK_INT(matched, 2);
     CHECK_INT(composite, 0);
-    CHECK_INT(nl_fp_match(&license, &none, &matched, &composite), 0);
+    CHECK_INT(nl_fp_match(&license, &none, &matched, &composite, NULL), 0);
     CHECK_INT(matched, 0);
 
     /* ANY needs a single part. */
     license.node.policy = NL_FP_POLICY_ANY;
-    CHECK_INT(nl_fp_match(&license, &one, &matched, &composite), 1);
+    CHECK_INT(nl_fp_match(&license, &one, &matched, &composite, NULL), 1);
     CHECK_INT(matched, 1);
-    CHECK_INT(nl_fp_match(&license, &none, &matched, &composite), 0);
+    CHECK_INT(nl_fp_match(&license, &none, &matched, &composite, NULL), 0);
 
     /* N_OF_M thresholds, including the implicit required == 1 case. */
     license.node.policy = NL_FP_POLICY_N_OF_M;
     license.node.required_parts = 2;
-    CHECK_INT(nl_fp_match(&license, &one, &matched, &composite), 0);
-    CHECK_INT(nl_fp_match(&license, &two, &matched, &composite), 1);
+    CHECK_INT(nl_fp_match(&license, &one, &matched, &composite, NULL), 0);
+    CHECK_INT(nl_fp_match(&license, &two, &matched, &composite, NULL), 1);
     license.node.required_parts = 0;
-    CHECK_INT(nl_fp_match(&license, &one, &matched, &composite), 1);
-    CHECK_INT(nl_fp_match(&license, &none, &matched, &composite), 0);
+    CHECK_INT(nl_fp_match(&license, &one, &matched, &composite, NULL), 1);
+    CHECK_INT(nl_fp_match(&license, &none, &matched, &composite, NULL), 0);
 
     /* Missing parts do not count. */
     license.node.required_parts = 2;
-    CHECK_INT(nl_fp_match(&license, &hidden, &matched, &composite), 1);
+    CHECK_INT(nl_fp_match(&license, &hidden, &matched, &composite, NULL), 1);
     CHECK_INT(matched, 2);
 
     /* Unknown policy value. */
     license.node.policy = (nl_fp_policy)99;
-    CHECK_INT(nl_fp_match(&license, &same, &matched, &composite), 0);
+    CHECK_INT(nl_fp_match(&license, &same, &matched, &composite, NULL), 0);
 }
 
 /* ------------------------------------------------------------------ */
@@ -450,9 +450,9 @@ void test_mcdc_time(void) {
                  NL_OK);
     opts.clock_skew_seconds = 10;
     CHECK_STATUS(nl_license_check(&license, &machine, 90, &opts, NULL), NL_OK);
-    opts.clock_skew_seconds = -10; /* not > 0: ignored */
+    opts.clock_skew_seconds = -10; /* negative values are rejected */
     CHECK_STATUS(nl_license_check(&license, &machine, 90, &opts, NULL),
-                 NL_E_NOT_YET_VALID);
+                 NL_E_INVALID_ARGUMENT);
     opts.clock_skew_seconds = 0;
 
     license.info.not_before = 0;
@@ -488,7 +488,8 @@ void test_mcdc_time(void) {
     license.info.expires_at = 0;
     opts.crl_data = (const uint8_t *)"NLCRL1.bad";
     opts.crl_len = 0;
-    CHECK_STATUS(nl_license_check(&license, &machine, 100, &opts, NULL), NL_OK);
+    CHECK_STATUS(nl_license_check(&license, &machine, 100, &opts, NULL),
+                 NL_E_INVALID_ARGUMENT);
     opts.crl_len = strlen("NLCRL1.bad");
     CHECK_STATUS(nl_license_check(&license, &machine, 100, &opts, NULL),
                  NL_E_MALFORMED);
