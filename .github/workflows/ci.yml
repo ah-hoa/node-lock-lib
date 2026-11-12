@@ -117,13 +117,13 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y clang llvm ninja-build
 
-      - name: Coverage (MC/DC >= 80%)
+      - name: Coverage (MC/DC >= 90%)
         env:
           CLANG: clang
           CXX: clang++
           LLVM_COV: llvm-cov
           LLVM_PROFDATA: llvm-profdata
-          MCDC_MIN: "80"
+          MCDC_MIN: "90"
         run: bash scripts/coverage-clang.sh
 
       - name: Upload coverage reports

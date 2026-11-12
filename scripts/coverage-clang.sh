@@ -9,9 +9,9 @@
 # Requirements: Clang 18+ (for -fcoverage-mcdc), llvm-profdata, llvm-cov,
 # Ninja, and a Linux host.  Override the tools with environment variables:
 #
-#   CLANG=/usr/lib/llvm-18/bin/clang \
-#   LLVM_COV=/usr/lib/llvm-18/bin/llvm-cov \
-#   LLVM_PROFDATA=/usr/lib/llvm-18/bin/llvm-profdata \
+#   CLANG=/usr/lib/llvm-20/bin/clang \
+#   LLVM_COV=/usr/lib/llvm-20/bin/llvm-cov \
+#   LLVM_PROFDATA=/usr/lib/llvm-20/bin/llvm-profdata \
 #   ./scripts/coverage-clang.sh
 #
 # SPDX-License-Identifier: MIT

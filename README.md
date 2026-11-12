@@ -539,10 +539,10 @@ dedicated build, runs the suite with fault injection enabled, merges profiles,
 and prints the summary:
 
 ```sh
-CLANG=/usr/lib/llvm-18/bin/clang \
-LLVM_COV=/usr/lib/llvm-18/bin/llvm-cov \
-LLVM_PROFDATA=/usr/lib/llvm-18/bin/llvm-profdata \
-MCDC_MIN=80 \
+CLANG=/usr/lib/llvm-20/bin/clang \
+LLVM_COV=/usr/lib/llvm-20/bin/llvm-cov \
+LLVM_PROFDATA=/usr/lib/llvm-20/bin/llvm-profdata \
+MCDC_MIN=90 \
 ./scripts/coverage-clang.sh
 ```
 
@@ -562,7 +562,7 @@ per-file breakdown, and the rationale for every remaining gap are documented in
 - **Windows MSVC** — builds with the Visual Studio generator, runs the tests,
   and checks the install tree.
 - **Clang MC/DC coverage** — runs `scripts/coverage-clang.sh` with
-  `MCDC_MIN=80` and uploads the summary and per-decision reports.
+  `MCDC_MIN=90` and uploads the summary and per-decision reports.
 
 All Linux and Windows jobs enable `NODELOCK_FAULT_INJECTION=ON` so the error
 paths are covered in CI as well.

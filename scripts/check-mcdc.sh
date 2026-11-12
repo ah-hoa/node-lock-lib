@@ -9,13 +9,13 @@
 # The last percentage on the TOTAL row is the MC/DC coverage; the earlier
 # columns are region, function, line and branch coverage.
 #
-# The threshold defaults to MCDC_MIN (or 80 when neither is set).
+# The threshold defaults to MCDC_MIN (or 90 when neither is set).
 #
 # SPDX-License-Identifier: MIT
 set -euo pipefail
 
 REPORT="${1:-}"
-MIN="${2:-${MCDC_MIN:-80}}"
+MIN="${2:-${MCDC_MIN:-90}}"
 
 if [ -z "$REPORT" ] || [ ! -f "$REPORT" ]; then
     echo "usage: $0 <llvm-cov-report.txt> [minimum-percent]" >&2
