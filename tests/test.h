@@ -165,6 +165,23 @@ void test_mcdc_crl_more(void);
 void test_mcdc_license_parse(void);
 void test_mcdc_round2(void);
 
+void test_mcdc_r3_fault_api(void);
+void test_mcdc_r3_random_chain(void);
+void test_mcdc_r3_terms_guard(void);
+void test_mcdc_r3_date_bounds(void);
+void test_mcdc_r3_base64_guard(void);
+void test_mcdc_r3_tpm_kind(void);
+void test_mcdc_r3_urandom_fallback(void);
+void test_mcdc_r3_io_faults(void);
+void test_mcdc_r3_snprintf(void);
+void test_mcdc_r3_long_paths(void);
+void test_mcdc_r3_cpu_vm(void);
+void test_mcdc_r3_cpuinfo(void);
+void test_mcdc_r3_machine_id_nul(void);
+void test_mcdc_r3_license_tags(void);
+void test_mcdc_r3_store_records(void);
+void test_mcdc_r3_license_opts(void);
+
 void test_fault_api(void);
 void test_fault_random(void);
 void test_fault_files(void);

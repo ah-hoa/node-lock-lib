@@ -228,6 +228,7 @@ if(NODELOCK_BUILD_TESTS)
         tests/test_platform.c
         tests/test_mcdc.c
         tests/test_mcdc_more.c
+        tests/test_mcdc_round3.c
         tests/test_fault.c)
     target_link_libraries(nodelock-tests PRIVATE nodelock_sign nodelock)
     target_include_directories(nodelock-tests PRIVATE
