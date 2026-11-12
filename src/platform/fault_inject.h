@@ -31,11 +31,22 @@ typedef enum nl_fi_op {
     NL_FI_MKDIR,
     NL_FI_FOPEN,
     NL_FI_RANDOM,
+    NL_FI_GETRANDOM,
     NL_FI_TPM_EK,
     NL_FI_TPM_SEAL,
     NL_FI_TPM_UNSEAL,
+    NL_FI_SNPRINTF,
+    NL_FI_SNPRINTF_TRUNC,
+    NL_FI_READ_ZERO,
+    NL_FI_WRITE_ZERO,
     NL_FI_OP_COUNT
 } nl_fi_op;
+
+/* snprintf wrapper used by the NL_SNPRINTF macro below: it lets tests
+ * force the "encoding error" result (-1) or a truncation report (a
+ * would-be length larger than the destination), neither of which the C
+ * library produces for the format strings the library uses. */
+int nl_fi_snprintf_result(int n);
 
 /* Clear all rules, the path filter, the time override and the virtual files. */
 void nl_fi_reset(void);
@@ -44,6 +55,13 @@ void nl_fi_reset(void);
  * errno_value is used by the POSIX layer; pass 0 for the default (EIO). */
 void nl_fi_fail(nl_fi_op op, int errno_value, int count);
 void nl_fi_fail_once(nl_fi_op op, int errno_value);
+
+/* Fail only the `occurrence`-th call to op (1-based) counted from the
+ * moment the rule is set, regardless of what the ordinary fail rules do.
+ * Useful for covering a specific short-circuit leg (e.g. the second random
+ * draw in a chain).  occurrence <= 0 is ignored.  The rule fires at most
+ * once; nl_fi_reset() clears it. */
+void nl_fi_fail_at(nl_fi_op op, int errno_value, int occurrence);
 
 /* Return EINTR from the next `count` calls before normal behaviour resumes. */
 void nl_fi_eintr(nl_fi_op op, int count);
@@ -58,6 +76,10 @@ void nl_fi_clear_time(void);
 
 /* Force nl_platform_tpm_available(): -1 restores the real probe. */
 void nl_fi_set_tpm_available(int available);
+
+/* Force nl_platform_cpu_hypervisor() on Linux x86: -1 restores the real
+ * CPUID probe, 0 forces "no hypervisor", 1 forces "hypervisor present". */
+void nl_fi_set_cpu_hypervisor(int value);
 
 /* Virtual files override nl_platform_read_file(), the Linux small-file reader,
  * and fopen() in the Linux machine collector.  add_file copies the data. */
@@ -77,6 +99,7 @@ int nl_fi_errno_value(nl_fi_op op, int fallback);
 int nl_fi_time_is_set(void);
 int64_t nl_fi_time_value(void);
 int nl_fi_tpm_override(void); /* -1 real probe, otherwise forced value */
+int nl_fi_cpu_override(void); /* -1 real probe, otherwise forced value */
 
 /* 1 when the path is overridden.  *status is 0 for a successful virtual file
  * or the nl_status the caller should return. */
@@ -97,5 +120,14 @@ int nl_fi_tpm_unseal_fake(const uint8_t *data, size_t len, uint8_t **out,
 #endif
 
 #endif /* NODELOCK_FAULT_INJECTION */
+
+/* Wrap snprintf so tests can inject its failure modes (encoding error,
+ * truncation report).  Production builds (NODELOCK_FAULT_INJECTION
+ * undefined) expand to plain snprintf. */
+#ifdef NODELOCK_FAULT_INJECTION
+#define NL_SNPRINTF(...) nl_fi_snprintf_result(snprintf(__VA_ARGS__))
+#else
+#define NL_SNPRINTF(...) snprintf(__VA_ARGS__)
+#endif
 
 #endif /* NODELOCK_FAULT_INJECT_H */

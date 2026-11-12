@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "core/nodelock_internal.h"
+#include "platform/fault_inject.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -451,7 +452,7 @@ nl_status nl_node_request_to_text(const nl_node_request *req,
     if (out_cap <= text_len) {
         return NL_E_BUFFER_TOO_SMALL;
     }
-    written = snprintf(out, out_cap, "%s.%s", NL_PREFIX_NODE, b64);
+    written = NL_SNPRINTF(out, out_cap, "%s.%s", NL_PREFIX_NODE, b64);
     if (written < 0 || (size_t)written >= out_cap) {
         return NL_E_BUFFER_TOO_SMALL;
     }

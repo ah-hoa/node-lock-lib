@@ -57,6 +57,11 @@ static ssize_t nl_os_read(int fd, void *buf, size_t len) {
         errno = nl_fi_errno_value(NL_FI_READ, EIO);
         return -1;
     }
+    if (nl_fi_should_fail(NL_FI_READ_ZERO, NULL)) {
+        /* End-of-file in the middle of a known-size file: the read loop
+         * treats it as a short read. */
+        return 0;
+    }
 #endif
     return read(fd, buf, len);
 }
@@ -70,6 +75,10 @@ static ssize_t nl_os_write(int fd, const void *buf, size_t len) {
     if (nl_fi_should_fail(NL_FI_WRITE, NULL)) {
         errno = nl_fi_errno_value(NL_FI_WRITE, EIO);
         return -1;
+    }
+    if (nl_fi_should_fail(NL_FI_WRITE_ZERO, NULL)) {
+        /* A write call that transfers no bytes. */
+        return 0;
     }
 #endif
     return write(fd, buf, len);
@@ -172,7 +181,18 @@ nl_status nl_platform_random(void *buf, size_t len) {
 #endif
 #if defined(__linux__) && defined(SYS_getrandom)
     while (done < len) {
-        long n = syscall(SYS_getrandom, p + done, len - done, 0);
+        long n;
+#ifdef NODELOCK_FAULT_INJECTION
+        if (nl_fi_should_fail(NL_FI_GETRANDOM, NULL)) {
+            /* Simulate a failing getrandom(2) so the /dev/urandom fallback
+             * path below is exercised. */
+            errno = nl_fi_errno_value(NL_FI_GETRANDOM, EIO);
+            n = -1;
+        } else
+#endif
+        {
+            n = syscall(SYS_getrandom, p + done, len - done, 0);
+        }
         if (n < 0) {
             if (errno == EINTR) {
                 continue;
@@ -256,14 +276,14 @@ nl_status nl_platform_app_dir(const char *app_name, char *out, size_t out_cap) {
         if (home == NULL || home[0] == '\0') {
             return NL_E_NOT_FOUND;
         }
-        n = snprintf(root, sizeof(root), "%s/.local/share", home);
+        n = NL_SNPRINTF(root, sizeof(root), "%s/.local/share", home);
     } else {
-        n = snprintf(root, sizeof(root), "%s", base);
+        n = NL_SNPRINTF(root, sizeof(root), "%s", base);
     }
     if (n < 0 || (size_t)n >= sizeof(root)) {
         return NL_E_BUFFER_TOO_SMALL;
     }
-    n = snprintf(out, out_cap, "%s/nodelock/%s", root, app_name);
+    n = NL_SNPRINTF(out, out_cap, "%s/nodelock/%s", root, app_name);
     if (n < 0 || (size_t)n >= out_cap) {
         return NL_E_BUFFER_TOO_SMALL;
     }
@@ -353,7 +373,7 @@ nl_status nl_platform_write_file(const char *path, const uint8_t *data,
     if (path == NULL || (data == NULL && len != 0)) {
         return NL_E_INVALID_ARGUMENT;
     }
-    n = snprintf(temp, sizeof(temp), "%s.tmp.%ld", path, (long)getpid());
+    n = NL_SNPRINTF(temp, sizeof(temp), "%s.tmp.%ld", path, (long)getpid());
     if (n < 0 || (size_t)n >= sizeof(temp)) {
         return NL_E_BUFFER_TOO_SMALL;
     }
@@ -483,14 +503,14 @@ static int nl_linux_anchor_path(const char *app_name, char *out, size_t cap) {
         if (home == NULL || home[0] == '\0') {
             return 0;
         }
-        n = snprintf(root, sizeof(root), "%s/.config", home);
+        n = NL_SNPRINTF(root, sizeof(root), "%s/.config", home);
     } else {
-        n = snprintf(root, sizeof(root), "%s", base);
+        n = NL_SNPRINTF(root, sizeof(root), "%s", base);
     }
     if (n < 0 || (size_t)n >= sizeof(root)) {
         return 0;
     }
-    n = snprintf(out, cap, "%s/nodelock/%s/anchor", root, app_name);
+    n = NL_SNPRINTF(out, cap, "%s/nodelock/%s/anchor", root, app_name);
     return n > 0 && (size_t)n < cap;
 }
 
@@ -632,7 +652,7 @@ nl_status nl_platform_anchor_write(const char *app_name,
         name_len = space != NULL ? (size_t)(space - line) : strlen(line);
         if (space != NULL && name_len == strlen(record_name) &&
             memcmp(line, record_name, name_len) == 0) {
-            int n = snprintf(out + out_len, out_cap - out_len, "%s %" PRId64 "\n",
+            int n = NL_SNPRINTF(out + out_len, out_cap - out_len, "%s %" PRId64 "\n",
                              record_name, value);
             if (n < 0 || (size_t)n >= out_cap - out_len) {
                 nl_secure_zero(out, out_cap);
@@ -646,7 +666,7 @@ nl_status nl_platform_anchor_write(const char *app_name,
             out_len += (size_t)n;
             replaced = 1;
         } else {
-            int n = snprintf(out + out_len, out_cap - out_len, "%s\n", line);
+            int n = NL_SNPRINTF(out + out_len, out_cap - out_len, "%s\n", line);
             if (n < 0 || (size_t)n >= out_cap - out_len) {
                 nl_secure_zero(out, out_cap);
                 nl_free(out);
@@ -665,7 +685,7 @@ nl_status nl_platform_anchor_write(const char *app_name,
         nl_free(text);
     }
     if (!replaced) {
-        int n = snprintf(out + out_len, out_cap - out_len, "%s %" PRId64 "\n",
+        int n = NL_SNPRINTF(out + out_len, out_cap - out_len, "%s %" PRId64 "\n",
                          record_name, value);
         if (n < 0 || (size_t)n >= out_cap - out_len) {
             nl_secure_zero(out, out_cap);
@@ -816,6 +836,11 @@ static int nl_linux_vm_detected(void) {
 }
 
 int nl_platform_cpu_hypervisor(void) {
+#ifdef NODELOCK_FAULT_INJECTION
+    if (nl_fi_cpu_override() >= 0) {
+        return nl_fi_cpu_override();
+    }
+#endif
 #ifdef NL_LINUX_HAVE_CPUID
     uint32_t a, b, c, d;
 #if defined(__x86_64__)

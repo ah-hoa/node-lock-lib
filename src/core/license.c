@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "core/nodelock_internal.h"
+#include "platform/fault_inject.h"
 
 #include <limits.h>
 #include <stdio.h>
@@ -816,7 +817,7 @@ nl_status nl_license_encode_text(const uint8_t *data, size_t len,
     if (out_cap <= text_len) {
         return NL_E_BUFFER_TOO_SMALL;
     }
-    written = snprintf(out, out_cap, "%s.%s.%s", NL_PREFIX_LICENSE,
+    written = NL_SNPRINTF(out, out_cap, "%s.%s.%s", NL_PREFIX_LICENSE,
                        b64_payload, b64_sig);
     if (written < 0 || (size_t)written != text_len) {
         return NL_E_BUFFER_TOO_SMALL;

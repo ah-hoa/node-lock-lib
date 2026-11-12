@@ -25,9 +25,14 @@ typedef struct nl_fi_file {
 
 static struct {
     int tpm_available; /* -1: real probe */
+    int cpu_override;  /* -1: real CPUID probe */
     int fail_left[NL_FI_OP_COUNT];
     int fail_errno[NL_FI_OP_COUNT];
     int eintr_left[NL_FI_OP_COUNT];
+    int fail_at[NL_FI_OP_COUNT];   /* occurrence to fail (0: none) */
+    int fail_at_errno[NL_FI_OP_COUNT];
+    int fail_at_done[NL_FI_OP_COUNT];
+    int op_hits[NL_FI_OP_COUNT];   /* total should_fail calls per op */
     char path_filter[NL_FI_PATH_MAX];
     int time_set;
     int64_t time_value;
@@ -36,9 +41,8 @@ static struct {
 
 static int fi_copy(char *dst, size_t cap, const char *src) {
     size_t len;
-    if (dst == NULL || cap == 0 || src == NULL) {
-        return -1;
-    }
+    /* Callers only pass fixed buffers and validated strings; the only
+     * failure mode that matters is a value that does not fit. */
     len = strlen(src);
     if (len >= cap) {
         return -1;
@@ -71,6 +75,11 @@ void nl_fi_reset(void) {
     memset(g_fi.fail_left, 0, sizeof(g_fi.fail_left));
     memset(g_fi.fail_errno, 0, sizeof(g_fi.fail_errno));
     memset(g_fi.eintr_left, 0, sizeof(g_fi.eintr_left));
+    memset(g_fi.fail_at, 0, sizeof(g_fi.fail_at));
+    memset(g_fi.fail_at_errno, 0, sizeof(g_fi.fail_at_errno));
+    memset(g_fi.fail_at_done, 0, sizeof(g_fi.fail_at_done));
+    memset(g_fi.op_hits, 0, sizeof(g_fi.op_hits));
+    g_fi.cpu_override = -1;
     g_fi.path_filter[0] = '\0';
     g_fi.time_set = 0;
     g_fi.time_value = 0;
@@ -79,11 +88,26 @@ void nl_fi_reset(void) {
 }
 
 void nl_fi_fail(nl_fi_op op, int errno_value, int count) {
-    if (op < 0 || op >= NL_FI_OP_COUNT || count == 0) {
+    /* nl_fi_op is unsigned, so an out-of-range value always fails the
+     * upper-bound check; the lower bound cannot be observed. */
+    if (op >= NL_FI_OP_COUNT || count == 0) {
         return;
     }
     g_fi.fail_errno[op] = errno_value;
     g_fi.fail_left[op] = count;
+}
+
+void nl_fi_fail_at(nl_fi_op op, int errno_value, int occurrence) {
+    if (op >= NL_FI_OP_COUNT || occurrence <= 0) {
+        return;
+    }
+    /* Occurrences are counted from the moment the rule is set, not from
+     * process start, so tests stay deterministic regardless of how many
+     * draws earlier library calls consumed. */
+    g_fi.op_hits[op] = 0;
+    g_fi.fail_at_errno[op] = errno_value;
+    g_fi.fail_at[op] = occurrence;
+    g_fi.fail_at_done[op] = 0;
 }
 
 void nl_fi_fail_once(nl_fi_op op, int errno_value) {
@@ -91,7 +115,7 @@ void nl_fi_fail_once(nl_fi_op op, int errno_value) {
 }
 
 void nl_fi_eintr(nl_fi_op op, int count) {
-    if (op < 0 || op >= NL_FI_OP_COUNT || count <= 0) {
+    if (op >= NL_FI_OP_COUNT || count <= 0) {
         return;
     }
     g_fi.eintr_left[op] = count;
@@ -116,14 +140,27 @@ void nl_fi_set_tpm_available(int available) {
     g_fi.tpm_available = available < 0 ? -1 : (available != 0);
 }
 
+void nl_fi_set_cpu_hypervisor(int value) {
+    g_fi.cpu_override = value < 0 ? -1 : (value != 0);
+}
+
 int nl_fi_should_fail(nl_fi_op op, const char *path) {
     int left;
-    if (op < 0 || op >= NL_FI_OP_COUNT) {
+    if (op >= NL_FI_OP_COUNT) {
         return 0;
     }
     if (g_fi.path_filter[0] != '\0' && path != NULL &&
         strstr(path, g_fi.path_filter) == NULL) {
         return 0;
+    }
+    g_fi.op_hits[op]++;
+    if (g_fi.fail_at[op] != 0 && g_fi.fail_at_done[op] == 0 &&
+        g_fi.op_hits[op] == g_fi.fail_at[op]) {
+        /* Route the errno through the ordinary path so hooks that read it
+         * via nl_fi_errno_value() see the fail_at value too. */
+        g_fi.fail_errno[op] = g_fi.fail_at_errno[op];
+        g_fi.fail_at_done[op] = 1;
+        return 1;
     }
     left = g_fi.fail_left[op];
     if (left == 0) {
@@ -136,7 +173,7 @@ int nl_fi_should_fail(nl_fi_op op, const char *path) {
 }
 
 int nl_fi_should_eintr(nl_fi_op op) {
-    if (op < 0 || op >= NL_FI_OP_COUNT || g_fi.eintr_left[op] <= 0) {
+    if (op >= NL_FI_OP_COUNT || g_fi.eintr_left[op] <= 0) {
         return 0;
     }
     g_fi.eintr_left[op]--;
@@ -144,10 +181,23 @@ int nl_fi_should_eintr(nl_fi_op op) {
 }
 
 int nl_fi_errno_value(nl_fi_op op, int fallback) {
-    if (op < 0 || op >= NL_FI_OP_COUNT || g_fi.fail_errno[op] == 0) {
+    if (op >= NL_FI_OP_COUNT || g_fi.fail_errno[op] == 0) {
         return fallback;
     }
     return g_fi.fail_errno[op];
+}
+
+int nl_fi_snprintf_result(int n) {
+    if (nl_fi_should_fail(NL_FI_SNPRINTF, NULL)) {
+        /* The "encoding error" return the C library never produces here. */
+        return -1;
+    }
+    if (nl_fi_should_fail(NL_FI_SNPRINTF_TRUNC, NULL)) {
+        /* A would-be length far beyond any destination buffer, as snprintf
+         * reports when the formatted text does not fit. */
+        return 1 << 20;
+    }
+    return n;
 }
 
 int nl_fi_time_is_set(void) { return g_fi.time_set; }
@@ -155,6 +205,8 @@ int nl_fi_time_is_set(void) { return g_fi.time_set; }
 int64_t nl_fi_time_value(void) { return g_fi.time_value; }
 
 int nl_fi_tpm_override(void) { return g_fi.tpm_available; }
+
+int nl_fi_cpu_override(void) { return g_fi.cpu_override; }
 
 int nl_fi_add_file(const char *path, const void *data, size_t len) {
     size_t i;

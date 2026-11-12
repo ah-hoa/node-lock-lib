@@ -7,6 +7,7 @@
  */
 #include "core/nodelock_internal.h"
 #include "nodelock/nodelock_sign.h"
+#include "platform/fault_inject.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -657,7 +658,7 @@ nl_status nl_crl_issue(const nl_keypair *keypair,
     if (out_cap <= text_len) {
         return NL_E_BUFFER_TOO_SMALL;
     }
-    written = snprintf(out, out_cap, "%s.%s.%s", NL_PREFIX_CRL, b64_payload,
+    written = NL_SNPRINTF(out, out_cap, "%s.%s.%s", NL_PREFIX_CRL, b64_payload,
                        b64_sig);
     if (written < 0 || (size_t)written != text_len) {
         return NL_E_BUFFER_TOO_SMALL;
