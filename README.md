@@ -85,6 +85,7 @@ ctest --test-dir build-msvc -C Release --output-on-failure
 | `NODELOCK_BUILD_TESTS` | `ON` | Build the unit suite and the CLI end-to-end test. |
 | `NODELOCK_BUILD_SHARED` | `OFF` | Reserved for a shared `nodelock` build. |
 | `NODELOCK_TPM` | `ON` | Probe for TPM support (tpm2-tss on Linux). |
+| `NODELOCK_TPM_TCTI` | *(empty)* | Linux tpm2-tss TCTI name, compiled in. Empty uses `device:/dev/tpmrm0`; CI uses `swtpm:host=127.0.0.1,port=2321`. There is no runtime override. |
 | `NODELOCK_COVERAGE` | `OFF` | Instrument for coverage (Clang MC/DC or GCC gcov). |
 | `NODELOCK_FAULT_INJECTION` | `OFF` | Enable test-only fault injection and the virtual file system. |
 | `NODELOCK_BUILD_DOCS` | `OFF` | Generate HTML API documentation with Doxygen. |
@@ -439,7 +440,12 @@ Platform details:
   magic/hash header so corruption fails closed.
 - **Linux** uses tpm2-tss ESYS and a deterministic owner-hierarchy primary key.
   It is compiled only when `NODELOCK_TPM=ON` and `tpm2-tss` is found
-  (`NODELOCK_HAVE_TSS2`); otherwise the TPM stubs report “unavailable”.
+  (`NODELOCK_HAVE_TSS2`); otherwise the TPM stubs report “unavailable”. The
+  TCTI is chosen at configure time with `NODELOCK_TPM_TCTI` (default
+  `device:/dev/tpmrm0`) and baked into the binary, so production has no
+  environment-variable backdoor; a simulator build can select
+  `swtpm:host=127.0.0.1,port=2321` instead. Sealed payloads are limited to the
+  TPM2 sensitive-data maximum (256 bytes).
 
 ## Wire formats
 
@@ -560,13 +566,17 @@ remaining gap are documented in [`tests/MCDC.md`](tests/MCDC.md).
 
 - **Linux GCC / Monocypher** and **Linux Clang / libsodium** — build, test,
   and verify `cmake --install` output.
-- **Linux TPM build** — installs `libtss2-dev`, configures with
-  `NODELOCK_TPM=ON`, and asserts the tpm2-tss path was enabled.
+- **Linux TPM / swtpm (FI ON and FI OFF)** — installs `libtss2-dev`, `swtpm`,
+  and the swtpm TCTI, starts a simulator, configures with
+  `NODELOCK_TPM=ON` and
+  `NODELOCK_TPM_TCTI=swtpm:host=127.0.0.1,port=2321`, asserts the tpm2-tss
+  path was enabled, and runs the full suite plus `tpm_real`. The positive
+  assertions therefore exercise the real tpm2-tss backend in both builds.
 - **Windows MSVC (FI ON and FI OFF)** — builds with the Visual Studio
   generator and runs the tests twice, once with fault injection and once
-  without. The FI-off job also runs `tpm_windows_real` explicitly; the test
-  clears any fault-injection override and talks to the real platform crypto
-  provider, skipping the positive assertions when the runner has no TPM.
+  without. Both jobs run `tpm_real` explicitly; the test clears any
+  fault-injection override and talks to the real platform crypto provider,
+  skipping the positive assertions when the runner has no TPM.
 - **Clang MC/DC coverage** — runs `scripts/coverage-clang.sh` with
   `MCDC_MIN=90` and uploads the summary and per-decision reports.
 - **Windows Clang MC/DC (report)** — runs `scripts/coverage-clang.ps1` and

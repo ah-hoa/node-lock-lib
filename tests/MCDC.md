@@ -118,9 +118,11 @@ Notes:
   separate Windows Clang job described below; that job is report-only.
 - The Monocypher backend is used for coverage; the libsodium backend is built
   and tested separately (`build-linux`) to keep both implementations in sync.
-- The Linux TPM path requires `tpm2-tss` and `/dev/tpmrm0`, so it is compiled
-  out of the coverage build. `tpm_linux.c` therefore contributes only its
-  stubs; the fake TPM backend covers the caller-side TPM logic.
+- The Linux TPM path requires `tpm2-tss`, so it is compiled out of the
+  coverage build. `tpm_linux.c` therefore contributes only its stubs; the fake
+  TPM backend covers the caller-side TPM logic. The real backend is exercised
+  separately by the `linux-tpm` CI job, which runs `tpm_real` against `swtpm`
+  with fault injection both on and off.
 - Fault injection is test-only and off by default. Production builds do not
   contain any of these hooks.
 

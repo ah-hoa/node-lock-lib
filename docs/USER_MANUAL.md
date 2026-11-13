@@ -167,6 +167,7 @@ ctest --test-dir build-msvc -C Release --output-on-failure
 | `NODELOCK_BUILD_SHARED` | `OFF` | Reserved for a shared `nodelock` build. |
 | `NODELOCK_BUILD_DOCS` | `OFF` | Generate HTML documentation with Doxygen. |
 | `NODELOCK_TPM` | `ON` | Probe for TPM support (tpm2-tss on Linux). |
+| `NODELOCK_TPM_TCTI` | *(empty)* | Linux tpm2-tss TCTI name, compiled in. Empty uses `device:/dev/tpmrm0`; CI uses `swtpm:host=127.0.0.1,port=2321`. No runtime override exists. |
 | `NODELOCK_COVERAGE` | `OFF` | Instrument for coverage. |
 | `NODELOCK_FAULT_INJECTION` | `OFF` | Test-only fault injection and virtual file system. |
 | `NODELOCK_CRYPTO` | `auto` | `auto`, `monocypher`, or `sodium`. |
@@ -1964,7 +1965,12 @@ Platform details:
   fails closed.
 - **Linux** uses tpm2-tss ESYS and a deterministic owner-hierarchy primary key.
   It is compiled only when `NODELOCK_TPM=ON` and `tpm2-tss` is found; otherwise
-  the TPM stubs report "unavailable".
+  the TPM stubs report "unavailable". The TCTI is selected at configure time
+  with `NODELOCK_TPM_TCTI` and compiled into the library; the default is
+  `device:/dev/tpmrm0`. This lets a CI or simulator build target a software TPM
+  such as `swtpm:host=127.0.0.1,port=2321` without adding any runtime
+  environment-variable override to production binaries. Sealed payloads are
+  limited to the TPM2 sensitive-data maximum of 256 bytes.
 
 If a TPM operation fails, the library falls back to the software path where
 possible. A hard TPM error is reported as `NL_E_TPM` only when the operation
@@ -2207,7 +2213,8 @@ written by `nodelock-issue keygen`, or pass the exact `NLPUB1....` text to
 
 No TPM was detected, or `--no-tpm` was used, or the Linux build did not find
 `tpm2-tss`. Licensing still works with the software fingerprint and clock
-fallback.
+fallback. For a build configured against a simulator, also check that the
+compiled-in `NODELOCK_TPM_TCTI` endpoint is reachable.
 
 ### "I copied the license to another machine and it fails"
 
