@@ -56,15 +56,41 @@ jobs:
           test -f install/share/doc/nodelock/LICENSE
 
   linux-tpm:
-    name: Linux TPM build (tpm2-tss)
+    # Runs the real tpm2-tss backend against swtpm, with and without fault
+    # injection, so the hardware path is actually exercised in CI.
+    name: Linux TPM / swtpm (fault injection ${{ matrix.fi }})
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        fi: ["ON", "OFF"]
     steps:
       - uses: actions/checkout@v4
 
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y ninja-build pkg-config libtss2-dev
+          sudo apt-get install -y ninja-build pkg-config libtss2-dev \
+            swtpm libtss2-tcti-swtpm0t64
+
+      - name: Start swtpm
+        run: |
+          mkdir -p "$RUNNER_TEMP/swtpm-state"
+          swtpm socket --tpm2 \
+            --tpmstate dir="$RUNNER_TEMP/swtpm-state" \
+            --server type=tcp,port=2321 \
+            --ctrl type=tcp,port=2322 \
+            --flags not-need-init,startup-clear \
+            --pid file="$RUNNER_TEMP/swtpm.pid" \
+            --daemon
+          for _ in $(seq 1 50); do
+            if ss -ltn | grep -q ':2321 '; then
+              exit 0
+            fi
+            sleep 0.1
+          done
+          echo "swtpm did not start listening" >&2
+          exit 1
 
       - name: Configure
         run: |
@@ -73,7 +99,9 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release \
             -DNODELOCK_CRYPTO=monocypher \
             -DNODELOCK_TPM=ON \
-            -DNODELOCK_FAULT_INJECTION=ON 2>&1 | tee configure.log
+            -DNODELOCK_FAULT_INJECTION=${{ matrix.fi }} \
+            -DNODELOCK_TPM_TCTI=swtpm:host=127.0.0.1,port=2321 \
+            2>&1 | tee configure.log
           grep -q "tpm2-tss enabled" configure.log
 
       - name: Build
@@ -81,6 +109,11 @@ jobs:
 
       - name: Test
         run: ctest --test-dir build --output-on-failure
+
+      # The positive assertions only run when a TPM is reachable; swtpm
+      # provides one, so this must pass for both FI settings.
+      - name: Real TPM test (swtpm)
+        run: ./build/nodelock-tests tpm_real
 
   windows:
     name: Windows MSVC (fault injection ${{ matrix.fi }})
@@ -105,16 +138,15 @@ jobs:
         run: ctest --test-dir build -C Release --output-on-failure
 
       # The TPM test disables any fault-injection override and talks to the
-      # real platform crypto provider.  Run it explicitly in the FI-off build
+      # real platform crypto provider.  Run it explicitly in both FI builds
       # so the hardware path is visible even though ctest already covers it.
       # GitHub's windows-2022 runners have no TPM, so the positive assertions
       # self-skip there; the negative checks still run.
-      - name: Real TPM test (no fault injection)
-        if: matrix.fi == 'OFF'
+      - name: Real TPM test
         run: |
           $exe = Get-ChildItem -Path build -Recurse -Filter nodelock-tests.exe |
             Select-Object -First 1
-          & $exe.FullName tpm_windows_real
+          & $exe.FullName tpm_real
 
       - name: Install
         if: matrix.fi == 'OFF'

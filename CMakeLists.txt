@@ -13,6 +13,9 @@ option(NODELOCK_COVERAGE "Instrument for coverage (clang MC/DC or gcc gcov)" OFF
 option(NODELOCK_FAULT_INJECTION "Enable test-only fault injection hooks" OFF)
 option(NODELOCK_BUILD_DOCS "Generate HTML documentation with Doxygen" OFF)
 
+set(NODELOCK_TPM_TCTI "" CACHE STRING
+    "tpm2-tss TCTI name (empty: device:/dev/tpmrm0; e.g. swtpm:host=127.0.0.1,port=2321 for CI)")
+
 set(NODELOCK_CRYPTO "auto" CACHE STRING
     "Crypto backend: auto, monocypher or sodium")
 set_property(CACHE NODELOCK_CRYPTO PROPERTY STRINGS auto monocypher sodium)
@@ -141,7 +144,14 @@ elseif(UNIX AND NOT APPLE)
         if(TSS2_FOUND)
             target_compile_definitions(nodelock PRIVATE NODELOCK_HAVE_TSS2)
             target_include_directories(nodelock PRIVATE ${TSS2_INCLUDE_DIRS})
+            # PUBLIC: nodelock is static, so consumers do the final link and
+            # need the -L paths when tpm2-tss lives outside the default dirs.
+            target_link_directories(nodelock PUBLIC ${TSS2_LIBRARY_DIRS})
             target_link_libraries(nodelock PRIVATE ${TSS2_LIBRARIES})
+            if(NODELOCK_TPM_TCTI)
+                target_compile_definitions(nodelock PRIVATE
+                    "NL_TPM2_TCTI=\"${NODELOCK_TPM_TCTI}\"")
+            endif()
             message(STATUS "NodeLock TPM: tpm2-tss enabled")
         else()
             message(STATUS "NodeLock TPM: tpm2-tss not found, Linux TPM disabled")
@@ -245,6 +255,10 @@ if(NODELOCK_BUILD_TESTS)
         tests/test_tpm.c
         tests/test_fault.c)
     target_link_libraries(nodelock-tests PRIVATE nodelock_sign nodelock)
+    if(TSS2_FOUND)
+        # test_tpm.c needs to know whether the real Linux backend exists.
+        target_compile_definitions(nodelock-tests PRIVATE NODELOCK_HAVE_TSS2)
+    endif()
     target_include_directories(nodelock-tests PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src
         ${CMAKE_CURRENT_SOURCE_DIR}/tests)

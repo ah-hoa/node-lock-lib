@@ -1,10 +1,12 @@
 /*
- * NodeLock - real TPM tests (Windows platform crypto provider).
+ * NodeLock - real TPM tests.
  *
- * These tests exercise the hardware TPM directly.  Fault injection is
- * explicitly disabled for the duration of the test, so even an FI-enabled
- * build (the CI Windows job) talks to the real device.  When no TPM is
- * present the positive assertions are skipped; the argument-validation and
+ * These tests exercise the hardware TPM directly: the Windows platform
+ * crypto provider, or tpm2-tss on Linux.  Fault injection is explicitly
+ * disabled for the duration of the test, so even an FI-enabled build talks
+ * to the real device.  A Linux build configured with NODELOCK_TPM_TCTI can
+ * point tpm2-tss at a software TPM (CI uses swtpm).  When no TPM is present
+ * the positive assertions are skipped; the argument-validation and
  * malformed-blob negatives still run.
  *
  * SPDX-License-Identifier: MIT
@@ -21,10 +23,12 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if defined(_WIN32)
+#if defined(_WIN32) || (defined(__linux__) && defined(NODELOCK_HAVE_TSS2))
 
 static const char tpm_app[] = "nodelock-tpm-test";
+#if defined(_WIN32)
 static const char tpm_other_app[] = "nodelock-tpm-other";
+#endif
 static const uint8_t tpm_msg[] = "nodelock real tpm payload";
 
 static void tpm_use_real_device(void) {
@@ -78,14 +82,17 @@ static void tpm_check_corrupt_blob(void) {
                  NL_E_TPM);
     free(plain);
 
+#if defined(_WIN32)
     /* Negative: a different app name selects a different persisted key, so
-     * the blob must not unseal.  This is the machine/app binding check. */
+     * the blob must not unseal.  This is the Windows app-binding check; the
+     * Linux backend binds to the TPM owner hierarchy instead. */
     plain = NULL;
     plain_len = 0;
     CHECK_STATUS(nl_platform_tpm_unseal(tpm_other_app, sealed, sealed_len,
                                         &plain, &plain_len),
                  NL_E_TPM);
     free(plain);
+#endif
 
     free(sealed);
 }
@@ -103,7 +110,7 @@ static void tpm_check_bad_method(void) {
     free(plain);
 }
 
-void test_tpm_windows_real(void) {
+void test_tpm_real(void) {
     char kind[16];
     uint8_t ek_a[NL_HASH_BYTES];
     uint8_t ek_b[NL_HASH_BYTES];
@@ -225,11 +232,11 @@ void test_tpm_windows_real(void) {
     free(unprot);
 }
 
-#else /* !_WIN32 */
+#else /* no TPM backend compiled in */
 
-void test_tpm_windows_real(void) {
-    /* The real TPM path is Windows-specific; Linux uses tpm2-tss and is
-     * exercised by the fake backend when fault injection is enabled. */
+void test_tpm_real(void) {
+    /* Windows always has the platform crypto provider; Linux only when
+     * tpm2-tss was found at configure time. */
 }
 
-#endif /* _WIN32 */
+#endif

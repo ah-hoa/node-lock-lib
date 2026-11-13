@@ -152,7 +152,7 @@ static const test_case tests[] = {
     {"fault_store", test_fault_store},
     {"fault_machine", test_fault_machine},
     {"fault_check", test_fault_check},
-    {"tpm_windows_real", test_tpm_windows_real},
+    {"tpm_real", test_tpm_real},
 };
 
 int main(int argc, char **argv) {
