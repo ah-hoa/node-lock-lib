@@ -88,9 +88,10 @@ void nl_fi_reset(void) {
 }
 
 void nl_fi_fail(nl_fi_op op, int errno_value, int count) {
-    /* nl_fi_op is unsigned, so an out-of-range value always fails the
-     * upper-bound check; the lower bound cannot be observed. */
-    if (op >= NL_FI_OP_COUNT || count == 0) {
+    /* The enum's underlying signedness is implementation-defined: GCC and
+     * Clang pick an unsigned type here while MSVC uses signed int, so guard
+     * both bounds to keep a cast of -1 from indexing before the arrays. */
+    if ((int)op < 0 || op >= NL_FI_OP_COUNT || count == 0) {
         return;
     }
     g_fi.fail_errno[op] = errno_value;
@@ -98,7 +99,7 @@ void nl_fi_fail(nl_fi_op op, int errno_value, int count) {
 }
 
 void nl_fi_fail_at(nl_fi_op op, int errno_value, int occurrence) {
-    if (op >= NL_FI_OP_COUNT || occurrence <= 0) {
+    if ((int)op < 0 || op >= NL_FI_OP_COUNT || occurrence <= 0) {
         return;
     }
     /* Occurrences are counted from the moment the rule is set, not from
@@ -115,7 +116,7 @@ void nl_fi_fail_once(nl_fi_op op, int errno_value) {
 }
 
 void nl_fi_eintr(nl_fi_op op, int count) {
-    if (op >= NL_FI_OP_COUNT || count <= 0) {
+    if ((int)op < 0 || op >= NL_FI_OP_COUNT || count <= 0) {
         return;
     }
     g_fi.eintr_left[op] = count;
@@ -146,7 +147,7 @@ void nl_fi_set_cpu_hypervisor(int value) {
 
 int nl_fi_should_fail(nl_fi_op op, const char *path) {
     int left;
-    if (op >= NL_FI_OP_COUNT) {
+    if ((int)op < 0 || op >= NL_FI_OP_COUNT) {
         return 0;
     }
     if (g_fi.path_filter[0] != '\0' && path != NULL &&
@@ -173,7 +174,7 @@ int nl_fi_should_fail(nl_fi_op op, const char *path) {
 }
 
 int nl_fi_should_eintr(nl_fi_op op) {
-    if (op >= NL_FI_OP_COUNT || g_fi.eintr_left[op] <= 0) {
+    if ((int)op < 0 || op >= NL_FI_OP_COUNT || g_fi.eintr_left[op] <= 0) {
         return 0;
     }
     g_fi.eintr_left[op]--;
@@ -181,7 +182,7 @@ int nl_fi_should_eintr(nl_fi_op op) {
 }
 
 int nl_fi_errno_value(nl_fi_op op, int fallback) {
-    if (op >= NL_FI_OP_COUNT || g_fi.fail_errno[op] == 0) {
+    if ((int)op < 0 || op >= NL_FI_OP_COUNT || g_fi.fail_errno[op] == 0) {
         return fallback;
     }
     return g_fi.fail_errno[op];

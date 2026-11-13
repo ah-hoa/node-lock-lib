@@ -191,4 +191,6 @@ void test_fault_store(void);
 void test_fault_machine(void);
 void test_fault_check(void);
 
+void test_tpm_windows_real(void);
+
 #endif /* NODELOCK_TEST_H */
