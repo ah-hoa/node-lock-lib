@@ -1959,7 +1959,9 @@ license.
 Platform details:
 
 - **Windows** uses the CNG Platform Crypto Provider
-  (`MS_PLATFORM_CRYPTO_PROVIDER`) with a persisted RSA seal key and OAEP.
+  (`MS_PLATFORM_CRYPTO_PROVIDER`) with a persisted RSA seal key and
+  RSAES-PKCS1-v1_5; sealed blobs carry a magic/hash header so corruption
+  fails closed.
 - **Linux** uses tpm2-tss ESYS and a deterministic owner-hierarchy primary key.
   It is compiled only when `NODELOCK_TPM=ON` and `tpm2-tss` is found; otherwise
   the TPM stubs report "unavailable".

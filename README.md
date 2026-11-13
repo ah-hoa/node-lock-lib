@@ -435,7 +435,8 @@ with the software fallback; it never requires a TPM to verify a license.
 Platform details:
 
 - **Windows** uses the CNG Platform Crypto Provider (`MS_PLATFORM_CRYPTO_PROVIDER`)
-  with a persisted RSA seal key and OAEP.
+  with a persisted RSA seal key and RSAES-PKCS1-v1_5; sealed blobs carry a
+  magic/hash header so corruption fails closed.
 - **Linux** uses tpm2-tss ESYS and a deterministic owner-hierarchy primary key.
   It is compiled only when `NODELOCK_TPM=ON` and `tpm2-tss` is found
   (`NODELOCK_HAVE_TSS2`); otherwise the TPM stubs report “unavailable”.
@@ -547,9 +548,11 @@ MCDC_MIN=90 \
 ```
 
 `MCDC_MIN` is optional. When set, `scripts/check-mcdc.sh` fails the run if the
-total MC/DC percentage drops below the threshold. The current results, the
-per-file breakdown, and the rationale for every remaining gap are documented in
-[`tests/MCDC.md`](tests/MCDC.md).
+total MC/DC percentage drops below the threshold. On Windows the equivalent
+helper is `scripts/coverage-clang.ps1`, which uses the GNU-style `clang.exe`
+driver and lld; see [`tests/MCDC.md`](tests/MCDC.md) for the toolchain details.
+The current results, the per-file breakdown, and the rationale for every
+remaining gap are documented in [`tests/MCDC.md`](tests/MCDC.md).
 
 ### Continuous integration
 
@@ -559,13 +562,20 @@ per-file breakdown, and the rationale for every remaining gap are documented in
   and verify `cmake --install` output.
 - **Linux TPM build** — installs `libtss2-dev`, configures with
   `NODELOCK_TPM=ON`, and asserts the tpm2-tss path was enabled.
-- **Windows MSVC** — builds with the Visual Studio generator, runs the tests,
-  and checks the install tree.
+- **Windows MSVC (FI ON and FI OFF)** — builds with the Visual Studio
+  generator and runs the tests twice, once with fault injection and once
+  without. The FI-off job also runs `tpm_windows_real` explicitly; the test
+  clears any fault-injection override and talks to the real platform crypto
+  provider, skipping the positive assertions when the runner has no TPM.
 - **Clang MC/DC coverage** — runs `scripts/coverage-clang.sh` with
   `MCDC_MIN=90` and uploads the summary and per-decision reports.
+- **Windows Clang MC/DC (report)** — runs `scripts/coverage-clang.ps1` and
+  uploads the Windows summary. It is report-only because the Windows-only
+  platform sources are not yet at the 90% bar.
 
-All Linux and Windows jobs enable `NODELOCK_FAULT_INJECTION=ON` so the error
-paths are covered in CI as well.
+The Linux jobs and the Windows FI-on job enable `NODELOCK_FAULT_INJECTION=ON`
+so the error paths are covered in CI as well; the Windows FI-off job exercises
+the production build.
 
 ## Documentation
 

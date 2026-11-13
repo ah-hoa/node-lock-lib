@@ -15,6 +15,9 @@ inside a boolean decision. Only `src/` is measured; `tests/` and
 - Ninja and a CTest-capable CMake 3.16+
 - A Linux host (the coverage build selects the Monocypher backend)
 
+On Windows the same instrumentation runs through the GNU-style `clang.exe`
+driver and lld; see [Windows coverage](#windows-coverage).
+
 On Ubuntu 24.04 the tools are under `/usr/lib/llvm-20/bin/`.
 
 ## Quick run
@@ -95,13 +98,13 @@ Monocypher backend), NodeLock 1.1.0:
 | `src/core/tlv.c` | 6 | 0 | 100.00% | 100.00% | 100.00% |
 | `src/core/util.c` | 79 | 4 | 94.94% | 95.54% | 95.80% |
 | `src/crypto/crypto_monocypher.c` | 5 | 0 | 100.00% | 93.48% | 86.36% |
-| `src/platform/fault_inject.c` | 33 | 0 | 100.00% | 96.43% | 91.30% |
+| `src/platform/fault_inject.c` | 40 | 0 | 100.00% | 96.43% | 92.00% |
 | `src/platform/platform_linux.c` | 108 | 14 | 87.04% | 94.10% | 90.47% |
 | `src/platform/tpm_linux.c` | 2 | 0 | 100.00% | 100.00% | 100.00% |
-| **TOTAL** | **656** | **57** | **91.31%** | **92.04%** | **90.77%** |
+| **TOTAL** | **663** | **57** | **91.40%** | **92.04%** | **90.82%** |
 
-The MC/DC gate is 90% (`MCDC_MIN=90` in CI); the measured total is 91.31%
-with 57 missed conditions out of 656, i.e. a margin of roughly nine
+The MC/DC gate is 90% (`MCDC_MIN=90` in CI); the measured total is 91.40%
+with 57 missed conditions out of 663, i.e. a margin of roughly nine
 condition pairs.
 
 Notes:
@@ -110,9 +113,9 @@ Notes:
   `src/platform/fault_inject.c` helper is measured and the fault tests drive
   the file, directory, random, clock and fake-TPM error paths in
   `platform_linux.c`.
-- The coverage build runs on Linux, so `platform_windows.c` and
-  `tpm_windows.c` do not appear. They are compiled and exercised by the MSVC
-  test run but are not MC/DC-instrumented there.
+- The Linux gate covers `platform_linux.c` and `tpm_linux.c` only. The
+  Windows-only `platform_windows.c` and `tpm_windows.c` are measured by the
+  separate Windows Clang job described below; that job is report-only.
 - The Monocypher backend is used for coverage; the libsodium backend is built
   and tested separately (`build-linux`) to keep both implementations in sync.
 - The Linux TPM path requires `tpm2-tss` and `/dev/tpmrm0`, so it is compiled
@@ -120,6 +123,57 @@ Notes:
   stubs; the fake TPM backend covers the caller-side TPM logic.
 - Fault injection is test-only and off by default. Production builds do not
   contain any of these hooks.
+
+## Windows coverage
+
+Visual Studio 2022 ships Clang 19 and the matching `llvm-profdata`/`llvm-cov`
+tools, so the same MC/DC instrumentation can run on Windows:
+
+```powershell
+pwsh -NoProfile -ExecutionPolicy Bypass -File ./scripts/coverage-clang.ps1
+```
+
+The script locates Visual Studio with `vswhere`, imports the x64 environment,
+finds Clang under `VC\Tools\Llvm`, configures a Ninja build with the
+GNU-style `clang.exe` driver, runs CTest, merges the profiles, and writes
+`build-win-cov/profdata/mcdc-summary.txt` plus the per-decision
+`mcdc.txt`. Pass `-MinMcdc 90` to enforce a threshold.
+
+Two Windows-specific toolchain details matter:
+
+- Use `clang.exe`/`clang++.exe`, not `clang-cl`. CMake rejects clang-cl when
+  `NODELOCK_COVERAGE=ON` on Windows.
+- Link with lld (`-fuse-ld=lld`, added by `nl_apply_coverage` on Windows).
+  MSVC's `link.exe` produces profraw files whose symbol-name section is
+  empty, and `llvm-profdata merge` fails with
+  `malformed instrumentation profile data: symbol name is empty`.
+  The GNU-style Clang driver with lld produces mergeable profiles.
+
+Measured on a Windows 11 host with a real TPM (Clang 19.1.5, Debug,
+fault injection on):
+
+| Scope | MC/DC conditions | Missed | MC/DC |
+| --- | ---: | ---: | ---: |
+| `src/platform/platform_windows.c` | 79 | 43 | 45.57% |
+| `src/platform/tpm_windows.c` | 39 | 25 | 35.90% |
+| All `src/` | 671 | 132 | 80.33% |
+| `src/` without the two Windows-only files | 553 | 64 | 88.43% |
+
+The exact `tpm_windows.c` count moves by a condition or two between runs:
+when a corrupted ciphertext happens to unpad to a nonzero length, unseal takes
+the header-check branch, otherwise it takes the short-plaintext branch. Both
+fail closed; the variation is a property of the real device, not test
+flakiness.
+
+The Windows-only platform files are the gap: `platform_windows.c` carries
+many DPAPI, registry, machine-collection and anchor branches that the current
+tests do not drive, and `tpm_windows.c` has provider-failure and legacy-layout
+paths. The real-TPM test exercises the positive seal/unseal and tamper paths,
+but GitHub's `windows-2022` runners have no TPM, so the CI run only reaches
+the negative argument checks and its numbers will be lower than the table
+above. The Windows job therefore publishes the report without a gate; raising
+those two files to the 90% bar needs additional platform fault-injection
+tests first.
 
 ## Remaining gaps
 
