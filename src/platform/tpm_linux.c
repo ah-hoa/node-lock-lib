@@ -28,16 +28,26 @@
 #include <tss2/tss2_mu.h>
 #include <tss2/tss2_tctildr.h>
 
-#define NL_TPM2_DEVICE "device:/dev/tpmrm0"
+/* The TCTI is a build-time choice.  Production builds use the resource
+ * manager; CI and simulator builds can select another tpm2-tss TCTI at
+ * configure time, e.g.
+ *   cmake -DNODELOCK_TPM_TCTI=swtpm:host=127.0.0.1,port=2321
+ * There is deliberately no runtime override. */
+#ifndef NL_TPM2_TCTI
+#define NL_TPM2_TCTI "device:/dev/tpmrm0"
+#define NL_TPM2_IS_DEVICE 1
+#else
+#define NL_TPM2_IS_DEVICE 0
+#endif
 
 static TSS2_RC nl_tpm_init(ESYS_CONTEXT **ctx, TSS2_TCTI_CONTEXT **tcti) {
     TSS2_RC rc;
     *ctx = NULL;
     *tcti = NULL;
-    if (access("/dev/tpmrm0", R_OK | W_OK) != 0) {
+    if (NL_TPM2_IS_DEVICE && access("/dev/tpmrm0", R_OK | W_OK) != 0) {
         return TSS2_TCTI_RC_IO_ERROR;
     }
-    rc = Tss2_TctiLdr_Initialize(NL_TPM2_DEVICE, tcti);
+    rc = Tss2_TctiLdr_Initialize(NL_TPM2_TCTI, tcti);
     if (rc != TSS2_RC_SUCCESS) {
         return rc;
     }
@@ -249,7 +259,7 @@ nl_status nl_platform_tpm_seal(const char *app_name, const uint8_t *data,
     }
     *out = NULL;
     *out_len = 0;
-    if (len == 0 || len > 1024u) {
+    if (len == 0 || len > sizeof(sensitive.sensitive.data.buffer)) {
         return NL_E_INVALID_ARGUMENT;
     }
 #ifdef NODELOCK_FAULT_INJECTION
@@ -274,10 +284,13 @@ nl_status nl_platform_tpm_seal(const char *app_name, const uint8_t *data,
     sensitive.sensitive.data.size = (UINT16)len;
     memcpy(sensitive.sensitive.data.buffer, data, len);
     /*
-     * size must cover the userAuth TPM2B (2 bytes) plus the data TPM2B.
-     * Using the fixed struct size is accepted by the marshaller.
+     * TPM2B_SENSITIVE_CREATE.size is the marshalled size of the two
+     * nested TPM2B values, not sizeof(TPMS_SENSITIVE_CREATE): the latter
+     * includes the maximum buffer capacities and shifts every following
+     * parameter in the command.
      */
-    sensitive.size = (UINT16)(sizeof(TPMS_SENSITIVE_CREATE));
+    sensitive.size = (UINT16)(2u + sensitive.sensitive.userAuth.size + 2u +
+                              sensitive.sensitive.data.size);
     memset(&outside, 0, sizeof(outside));
     memset(&pcr, 0, sizeof(pcr));
     nl_tpm_sealed_template(&in_public);
@@ -323,8 +336,8 @@ nl_status nl_platform_tpm_unseal(const char *app_name, const uint8_t *data,
     ESYS_TR primary = ESYS_TR_NONE;
     ESYS_TR object = ESYS_TR_NONE;
     TPM2B_PUBLIC *primary_pub = NULL;
-    TPM2B_PRIVATE *priv = NULL;
-    TPM2B_PUBLIC *pub = NULL;
+    TPM2B_PRIVATE priv;
+    TPM2B_PUBLIC pub;
     TPM2B_SENSITIVE_DATA *unsealed = NULL;
     size_t offset = 0;
     TSS2_RC rc;
@@ -353,21 +366,19 @@ nl_status nl_platform_tpm_unseal(const char *app_name, const uint8_t *data,
         nl_tpm_fini(ctx, tcti);
         return NL_E_TPM;
     }
+    memset(&priv, 0, sizeof(priv));
+    memset(&pub, 0, sizeof(pub));
     rc = Tss2_MU_TPM2B_PRIVATE_Unmarshal(data, len, &offset, &priv);
     if (rc == TSS2_RC_SUCCESS) {
         rc = Tss2_MU_TPM2B_PUBLIC_Unmarshal(data, len, &offset, &pub);
     }
     if (rc != TSS2_RC_SUCCESS) {
-        Esys_Free(priv);
-        Esys_Free(pub);
         Esys_FlushContext(ctx, primary);
         nl_tpm_fini(ctx, tcti);
         return NL_E_TPM;
     }
     rc = Esys_Load(ctx, primary, ESYS_TR_PASSWORD, ESYS_TR_NONE,
-                   ESYS_TR_NONE, priv, pub, &object);
-    Esys_Free(priv);
-    Esys_Free(pub);
+                   ESYS_TR_NONE, &priv, &pub, &object);
     if (rc != TSS2_RC_SUCCESS) {
         Esys_FlushContext(ctx, primary);
         nl_tpm_fini(ctx, tcti);
