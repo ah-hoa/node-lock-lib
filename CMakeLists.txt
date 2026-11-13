@@ -17,25 +17,38 @@ set(NODELOCK_CRYPTO "auto" CACHE STRING
     "Crypto backend: auto, monocypher or sodium")
 set_property(CACHE NODELOCK_CRYPTO PROPERTY STRINGS auto monocypher sodium)
 
-if(MSVC)
+if(MSVC OR CMAKE_C_SIMULATE_ID STREQUAL "MSVC")
     add_compile_definitions(_CRT_SECURE_NO_WARNINGS)
 endif()
 
 # Coverage instrumentation differs per compiler:
 #   * MSVC: /Z7 debug info only (use Visual Studio or OpenCppCoverage).
-#   * Clang (non-MSVC driver): native source-based MC/DC coverage.
+#   * Clang: native source-based MC/DC coverage.  On Windows the GNU-style
+#     clang driver must link with lld-link; MSVC's link.exe emits profile data
+#     with an empty symbol-name section that llvm-profdata cannot merge.
 #   * GCC: gcov branch coverage; MC/DC is approximated by condition coverage.
 function(nl_apply_coverage target)
     if(NOT NODELOCK_COVERAGE)
         return()
     endif()
-    if(MSVC OR CMAKE_C_SIMULATE_ID STREQUAL "MSVC")
-        target_compile_options(${target} PRIVATE /Z7)
-    elseif(CMAKE_C_COMPILER_ID MATCHES "Clang")
+    if(CMAKE_C_COMPILER_ID MATCHES "Clang")
+        if(WIN32 AND CMAKE_C_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
+            message(FATAL_ERROR
+                "NODELOCK_COVERAGE on Windows requires the GNU-style clang "
+                "driver and lld. Configure with -DCMAKE_C_COMPILER=clang.exe "
+                "and -DCMAKE_CXX_COMPILER=clang++.exe, not clang-cl.")
+        endif()
         target_compile_options(${target} PRIVATE
             -fprofile-instr-generate -fcoverage-mapping -fcoverage-mcdc
             -O0 -g)
-        target_link_options(${target} PRIVATE -fprofile-instr-generate)
+        if(WIN32)
+            target_link_options(${target} PRIVATE
+                -fprofile-instr-generate -fuse-ld=lld)
+        else()
+            target_link_options(${target} PRIVATE -fprofile-instr-generate)
+        endif()
+    elseif(MSVC OR CMAKE_C_SIMULATE_ID STREQUAL "MSVC")
+        target_compile_options(${target} PRIVATE /Z7)
     else()
         target_compile_options(${target} PRIVATE --coverage -O0 -g)
         target_link_options(${target} PRIVATE --coverage)
