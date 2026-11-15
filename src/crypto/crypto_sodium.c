@@ -11,9 +11,18 @@
 
 #include <string.h>
 
+#ifdef NODELOCK_FAULT_INJECTION
+#include "platform/fault_inject.h"
+#endif
+
 int nl_crypto_init(void) { return sodium_init() < 0 ? -1 : 0; }
 
 int nl_crypto_random(void *buf, size_t len) {
+#ifdef NODELOCK_FAULT_INJECTION
+    if (nl_fi_should_fail(NL_FI_RANDOM, NULL)) {
+        return -1;
+    }
+#endif
     randombytes_buf(buf, len);
     return 0;
 }
