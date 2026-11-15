@@ -156,10 +156,9 @@ jobs:
           if (-not (Test-Path "install/share/doc/nodelock/LICENSE")) { exit 1 }
 
   windows-coverage:
-    # Report-only: the Windows-only platform sources are not yet at the 90%
-    # bar, so this job proves the toolchain and publishes the report without
-    # gating.  See tests/MCDC.md for the current numbers.
-    name: Windows Clang MC/DC (report)
+    # Gates the Windows-only platform sources at the same 90% MC/DC bar as
+    # Linux.  See tests/MCDC.md for the current numbers.
+    name: Windows Clang MC/DC (>= 90%)
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
@@ -171,9 +170,9 @@ jobs:
             choco install ninja -y --no-progress
           }
 
-      - name: Coverage (MC/DC report)
+      - name: Coverage (MC/DC >= 90%)
         shell: pwsh
-        run: pwsh -NoProfile -ExecutionPolicy Bypass -File ./scripts/coverage-clang.ps1
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File ./scripts/coverage-clang.ps1 -MinMcdc 90
 
       - name: Upload coverage reports
         if: always()
@@ -194,7 +193,27 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang llvm ninja-build
+          sudo apt-get install -y clang llvm ninja-build pkg-config \
+            libtss2-dev swtpm libtss2-tcti-swtpm0t64
+
+      - name: Start swtpm
+        run: |
+          mkdir -p "$RUNNER_TEMP/swtpm-state"
+          swtpm socket --tpm2 \
+            --tpmstate dir="$RUNNER_TEMP/swtpm-state" \
+            --server type=tcp,port=2321 \
+            --ctrl type=tcp,port=2322 \
+            --flags not-need-init,startup-clear \
+            --pid file="$RUNNER_TEMP/swtpm.pid" \
+            --daemon
+          for _ in $(seq 1 50); do
+            if ss -ltn | grep -q ':2321 '; then
+              exit 0
+            fi
+            sleep 0.1
+          done
+          echo "swtpm did not start listening" >&2
+          exit 1
 
       - name: Coverage (MC/DC >= 90%)
         env:
@@ -203,6 +222,8 @@ jobs:
           LLVM_COV: llvm-cov
           LLVM_PROFDATA: llvm-profdata
           MCDC_MIN: "90"
+          NODELOCK_TPM: "ON"
+          NODELOCK_TPM_TCTI: "swtpm:host=127.0.0.1,port=2321"
         run: bash scripts/coverage-clang.sh
 
       - name: Upload coverage reports

@@ -549,9 +549,15 @@ and prints the summary:
 CLANG=/usr/lib/llvm-20/bin/clang \
 LLVM_COV=/usr/lib/llvm-20/bin/llvm-cov \
 LLVM_PROFDATA=/usr/lib/llvm-20/bin/llvm-profdata \
+NODELOCK_TPM=ON \
+NODELOCK_TPM_TCTI='swtpm:host=127.0.0.1,port=2321' \
 MCDC_MIN=90 \
 ./scripts/coverage-clang.sh
 ```
+
+When `tpm2-tss` is installed the coverage build includes the real
+`src/platform/tpm_linux.c`; point `NODELOCK_TPM_TCTI` at a running software TPM
+(`swtpm`) so the hardware path is exercised as well as the fake backend.
 
 `MCDC_MIN` is optional. When set, `scripts/check-mcdc.sh` fails the run if the
 total MC/DC percentage drops below the threshold. On Windows the equivalent
@@ -577,11 +583,16 @@ remaining gap are documented in [`tests/MCDC.md`](tests/MCDC.md).
   without. Both jobs run `tpm_real` explicitly; the test clears any
   fault-injection override and talks to the real platform crypto provider,
   skipping the positive assertions when the runner has no TPM.
-- **Clang MC/DC coverage** — runs `scripts/coverage-clang.sh` with
-  `MCDC_MIN=90` and uploads the summary and per-decision reports.
-- **Windows Clang MC/DC (report)** — runs `scripts/coverage-clang.ps1` and
-  uploads the Windows summary. It is report-only because the Windows-only
-  platform sources are not yet at the 90% bar.
+- **Clang MC/DC coverage** — installs `libtss2-dev` and `swtpm`, starts a
+  simulator, then runs `scripts/coverage-clang.sh` with `MCDC_MIN=90` and
+  `NODELOCK_TPM_TCTI=swtpm:host=127.0.0.1,port=2321`, so the real Linux TPM
+  backend is part of the measured total. Uploads the summary and per-decision
+  reports.
+- **Windows Clang MC/DC (>= 90%)** — runs `scripts/coverage-clang.ps1
+  -MinMcdc 90` and uploads the Windows summary. The Windows-only platform
+  sources are driven deterministically through the fault-injection seams, so
+  the job gates at the same 90% bar as Linux even though the runners have no
+  TPM.
 
 The Linux jobs and the Windows FI-on job enable `NODELOCK_FAULT_INJECTION=ON`
 so the error paths are covered in CI as well; the Windows FI-off job exercises

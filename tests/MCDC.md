@@ -14,6 +14,7 @@ inside a boolean decision. Only `src/` is measured; `tests/` and
 - `llvm-profdata` and `llvm-cov` from the same LLVM release
 - Ninja and a CTest-capable CMake 3.16+
 - A Linux host (the coverage build selects the Monocypher backend)
+- Optional: `libtss2-dev` and `swtpm` to measure the real Linux TPM backend
 
 On Windows the same instrumentation runs through the GNU-style `clang.exe`
 driver and lld; see [Windows coverage](#windows-coverage).
@@ -30,12 +31,19 @@ error paths are exercised:
 CLANG=/usr/lib/llvm-20/bin/clang \
 LLVM_COV=/usr/lib/llvm-20/bin/llvm-cov \
 LLVM_PROFDATA=/usr/lib/llvm-20/bin/llvm-profdata \
+NODELOCK_TPM=ON \
+NODELOCK_TPM_TCTI='swtpm:host=127.0.0.1,port=2321' \
 MCDC_MIN=90 \
 ./scripts/coverage-clang.sh
 ```
 
 `MCDC_MIN` is optional; when set, `scripts/check-mcdc.sh` fails the run if the
 total MC/DC percentage drops below the threshold.
+
+`NODELOCK_TPM=ON` includes the real `src/platform/tpm_linux.c` whenever
+`tpm2-tss` is found. With `NODELOCK_TPM_TCTI` pointing at a running `swtpm`
+instance, the coverage run exercises the real TPM backend instead of the
+stubs. CI does this so the measured total reflects the code that ships.
 
 ## Manual run
 
@@ -46,7 +54,9 @@ cmake -S . -B build-cov -G Ninja \
     -DCMAKE_CXX_COMPILER=/usr/lib/llvm-20/bin/clang++ \
     -DNODELOCK_CRYPTO=monocypher \
     -DNODELOCK_COVERAGE=ON \
-    -DNODELOCK_FAULT_INJECTION=ON
+    -DNODELOCK_FAULT_INJECTION=ON \
+    -DNODELOCK_TPM=ON \
+    -DNODELOCK_TPM_TCTI='swtpm:host=127.0.0.1,port=2321'
 
 cmake --build build-cov -j
 
@@ -82,14 +92,14 @@ shown to change the outcome on its own.
 
 ## Current results
 
-Measured with Clang 20.1.2 on Ubuntu 24.04 (GCC 13.3 system toolchain,
-Monocypher backend), NodeLock 1.1.0:
+Measured with Clang 20.1.2 on Ubuntu 24.04 (Monocypher backend), NodeLock
+1.1.0, with `tpm2-tss` linked and the real backend pointed at `swtpm`:
 
 | File | MC/DC conditions | Missed | MC/DC | Lines | Branches |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | `src/core/base64.c` | 22 | 0 | 100.00% | 100.00% | 100.00% |
 | `src/core/crl.c` | 40 | 3 | 92.50% | 89.42% | 88.61% |
-| `src/core/fingerprint.c` | 36 | 5 | 86.11% | 93.44% | 92.47% |
+| `src/core/fingerprint.c` | 36 | 5 | 86.11% | 93.44% | 91.78% |
 | `src/core/key.c` | 24 | 1 | 95.83% | 88.78% | 90.00% |
 | `src/core/license.c` | 109 | 15 | 86.24% | 90.63% | 89.60% |
 | `src/core/node.c` | 68 | 0 | 100.00% | 92.16% | 93.38% |
@@ -99,13 +109,12 @@ Monocypher backend), NodeLock 1.1.0:
 | `src/core/util.c` | 79 | 4 | 94.94% | 95.54% | 95.80% |
 | `src/crypto/crypto_monocypher.c` | 5 | 0 | 100.00% | 93.48% | 86.36% |
 | `src/platform/fault_inject.c` | 40 | 0 | 100.00% | 96.43% | 92.00% |
-| `src/platform/platform_linux.c` | 108 | 14 | 87.04% | 94.10% | 90.47% |
-| `src/platform/tpm_linux.c` | 2 | 0 | 100.00% | 100.00% | 100.00% |
-| **TOTAL** | **663** | **57** | **91.40%** | **92.04%** | **90.82%** |
+| `src/platform/platform_linux.c` | 108 | 7 | 93.52% | 94.37% | 92.09% |
+| `src/platform/tpm_linux.c` | 22 | 11 | 50.00% | 88.06% | 71.17% |
+| **TOTAL** | **683** | **61** | **91.07%** | **91.73%** | **90.19%** |
 
-The MC/DC gate is 90% (`MCDC_MIN=90` in CI); the measured total is 91.40%
-with 57 missed conditions out of 663, i.e. a margin of roughly nine
-condition pairs.
+The MC/DC gate is 90% (`MCDC_MIN=90` in CI); the measured total is 91.07%
+with 61 missed conditions out of 683, i.e. a margin of seven conditions.
 
 Notes:
 
@@ -113,16 +122,17 @@ Notes:
   `src/platform/fault_inject.c` helper is measured and the fault tests drive
   the file, directory, random, clock and fake-TPM error paths in
   `platform_linux.c`.
-- The Linux gate covers `platform_linux.c` and `tpm_linux.c` only. The
+- The Linux gate covers `platform_linux.c` and the real `tpm_linux.c`. The
   Windows-only `platform_windows.c` and `tpm_windows.c` are measured by the
-  separate Windows Clang job described below; that job is report-only.
+  separate Windows Clang job described below, which is gated at the same 90%
+  bar.
 - The Monocypher backend is used for coverage; the libsodium backend is built
   and tested separately (`build-linux`) to keep both implementations in sync.
-- The Linux TPM path requires `tpm2-tss`, so it is compiled out of the
-  coverage build. `tpm_linux.c` therefore contributes only its stubs; the fake
-  TPM backend covers the caller-side TPM logic. The real backend is exercised
-  separately by the `linux-tpm` CI job, which runs `tpm_real` against `swtpm`
-  with fault injection both on and off.
+- `tpm_linux.c` is compiled against `tpm2-tss` and talks to `swtpm`, so the
+  seal/unseal, capability and endorsement-key paths run for real. The
+  remaining gaps are the device-only access guard (constant-folded when the
+  TCTI is not `device:`) and defensive error legs a healthy software TPM
+  cannot produce; see [Remaining gaps](#remaining-gaps).
 - Fault injection is test-only and off by default. Production builds do not
   contain any of these hooks.
 
@@ -156,33 +166,26 @@ fault injection on):
 
 | Scope | MC/DC conditions | Missed | MC/DC |
 | --- | ---: | ---: | ---: |
-| `src/platform/platform_windows.c` | 79 | 43 | 45.57% |
-| `src/platform/tpm_windows.c` | 39 | 25 | 35.90% |
-| All `src/` | 671 | 132 | 80.33% |
-| `src/` without the two Windows-only files | 553 | 64 | 88.43% |
+| `src/platform/platform_windows.c` | 81 | 7 | 91.36% |
+| `src/platform/tpm_windows.c` | 41 | 0 | 100.00% |
+| All `src/` | 683 | 60 | 91.22% |
 
-The exact `tpm_windows.c` count moves by a condition or two between runs:
-when a corrupted ciphertext happens to unpad to a nonzero length, unseal takes
-the header-check branch, otherwise it takes the short-plaintext branch. Both
-fail closed; the variation is a property of the real device, not test
-flakiness.
-
-The Windows-only platform files are the gap: `platform_windows.c` carries
-many DPAPI, registry, machine-collection and anchor branches that the current
-tests do not drive, and `tpm_windows.c` has provider-failure and legacy-layout
-paths. The real-TPM test exercises the positive seal/unseal and tamper paths,
-but GitHub's `windows-2022` runners have no TPM, so the CI run only reaches
-the negative argument checks and its numbers will be lower than the table
-above. The Windows job therefore publishes the report without a gate; raising
-those two files to the 90% bar needs additional platform fault-injection
-tests first.
+The Windows-only platform sources are driven deterministically by the
+fault-injection seams (`nl_fi_set_tpm_available`, `NL_FI_TPM_EK`, the
+registry/SMBIOS overrides, and the CNG mocks), so the numbers do not depend on
+whether the host or the GitHub runner has a TPM. `scripts/coverage-clang.ps1
+-MinMcdc 90` gates the job at the same 90% bar as Linux; the CI job runs with
+that flag. `platform_windows.c` retains seven defensive conditions (DPAPI,
+registry and anchor guards) that internal callers cannot falsify; the rest of
+the Windows-only code is covered.
 
 ## Remaining gaps
 
-The 57 missed conditions (per `scripts/gap-lines.sh` over the per-decision
+The 61 missed conditions (per `scripts/gap-lines.sh` over the per-decision
 report) fall into the groups below. None of them is reachable from the
 public API on the coverage host; they are defensive guards for inputs that
-internal callers can never produce, or host-gated conditions.
+internal callers can never produce, host-gated conditions, or TPM error legs a
+healthy software TPM cannot emit.
 
 ### 1. Static internal helpers with NULL/empty guards
 
@@ -206,8 +209,7 @@ API.
 | `src/core/fingerprint.c:18` | `nl_machine_add_part` name/value guard (static helper; `nl_fp_match` rejects `part_count == 0` up front) |
 | `src/platform/platform_linux.c:247` | DMI path trim `len == 0` leg (`len >= sizeof(tmp)` is covered) |
 | `src/platform/platform_linux.c:616` | anchor-write `strrchr`/bounds guard (the path is built by `nl_linux_anchor_path` and always contains `/` within bounds) |
-| `src/platform/platform_linux.c:710` | `nl_linux_read_small` argument guard (3 legs; all callers pass literals and fixed buffers) |
-| `src/platform/platform_linux.c:873` | `nl_linux_add_part` `value == NULL` leg (the `value[0] == '\0'` leg is covered) |
+| `src/platform/platform_linux.c:882` | `nl_linux_add_part` `value == NULL` leg (the `value[0] == '\0'` leg is covered) |
 
 ### 2. Defensively unreachable legs after earlier validation
 
@@ -238,26 +240,38 @@ API.
 - `src/core/key.c:70` — a 64-character hex string always decodes to 32
   bytes, so `n == NL_PUBLIC_KEY_BYTES` cannot be false after a successful
   decode.
-- `src/core/fingerprint.c:70` — the endorsement-key hash and hex-encode
-  success legs of the fake-backend path cannot be falsified independently.
+- `src/core/fingerprint.c:70` — the hex-encode leg cannot fail: the caller
+  sizes the output buffer for exactly `NL_HASH_BYTES * 2 + 1` characters, so
+  `nl_hex_encode` always succeeds once the EK hash does. (The failing-EK leg
+  is covered by `test_mcdc_r3_shared_fi`.)
 - `src/core/fingerprint.c:273` — `matched > 0` is implied by
   `matched == part_count`: `nl_fp_match` rejects `part_count == 0` before
   the policy switch runs.
 - `src/platform/platform_linux.c:335` — the `st_size < 0` leg after a
   successful `fstat` cannot occur.
-- `src/platform/platform_linux.c:690` — the append snprintf guard's
-  truncation leg is bounded by the remaining capacity computation; the
-  fault-injection truncation hook covers the replace/copy arms (see
-  `test_mcdc_r3_snprintf`), but this occurrence ordering needs an existing
-  unmatched line immediately before the append call, which no test
-  sequence reaches.
-- `src/platform/platform_linux.c:749` — the real-file whitespace-trim arms
-  (`\r`, space, tab) need files planted in the real sysfs/DMI trees, which
-  requires root; the virtual-file fault path covers the `\n` arm and the
-  first-condition pair.
-- `src/platform/platform_linux.c:777` — the CPU-info parse loop's
+- `src/platform/platform_linux.c:749` — the trim loop's `n > 0` false leg is
+  unreachable: the reader returns early when the read yields zero bytes, so
+  the loop only runs with `n > 0`. The `\n`, `\r`, space and tab arms are
+  covered directly by `test_mcdc_r3_machine_id_nul` through the FI-only
+  `nl_fi_linux_read_small` wrapper.
+- `src/platform/platform_linux.c:786` — the CPU-info parse loop's
   `o != 0` leg: the `!space` hit already ends the scan, so the two legs of
   the conjunction never vary independently.
+- `src/platform/tpm_linux.c:48` — the device-node access guard is
+  constant-folded away whenever the build selects a non-device TCTI (as
+  `swtpm` does), so its false leg cannot execute.
+- `src/platform/tpm_linux.c:168` — the `kind()` capability check: `swtpm`
+  returns one property, so the `count > 1` leg is never true, and the
+  `property == TPM2_PT_FIRMWARE_VERSION_1` leg is never true because the
+  second requested property is the vendor string.
+- `src/platform/tpm_linux.c:206` — `nl_tpm_create_primary` either fails or
+  returns a non-NULL public area, so the two legs cannot vary independently.
+- `src/platform/tpm_linux.c:217` — marshalling a valid public area always
+  succeeds with a non-zero offset.
+- `src/platform/tpm_linux.c:390` — the unseal header check's failing legs
+  require a corrupted record that still passes the earlier length/magic
+  guards; `swtpm` cannot produce that combination from the sealed blobs the
+  tests create.
 
 ### 3. The `NL_SNPRINTF` fault-injection hook
 
@@ -292,14 +306,24 @@ The MC/DC-oriented tests live in `tests/test_mcdc.c`,
 adds the fault-injection-driven recovery cases: the `NL_SNPRINTF` /
 `NL_FI_SNPRINTF_TRUNC` hook cases for the text encoders and the anchor
 writer, the base64 `out == NULL, cap == 0` capacity leg, the machine with
-an overstated `part_count`, and the environment-driven long-path cases.
-`scripts/gap-lines.sh` and `scripts/vector-detail.sh` (one source file per
-invocation) list and inspect the decisions that remain below 100%.
+an overstated `part_count`, the environment-driven long-path cases, the
+cross-platform `test_mcdc_r3_shared_fi` formatter/key-save cases, and the
+direct small-file-reader trimming cases. `scripts/gap-lines.sh` and
+`scripts/vector-detail.sh` (one source file per invocation) list and inspect
+the decisions that remain below 100%.
 
 The environment-driven anchor and app-directory legs (`XDG_CONFIG_HOME`,
 `XDG_DATA_HOME`, `HOME`) live in `tests/test_platform.c`;
 fault-injection tests live in `tests/test_fault.c` and only run when
 `NODELOCK_FAULT_INJECTION=ON`; they are a no-op in normal builds.
 
-GitHub Actions runs the coverage job with `MCDC_MIN=90`, so a regression
-below the documented total fails CI.
+The Windows-only platform and TPM paths are exercised by
+`tests/test_windows_fi.c`, which drives the registry, SMBIOS, CNG and TPM
+seams without a real device. Where a pure helper is static, the file exposes
+an FI-only wrapper (for example `nl_fi_linux_read_small` or
+`nl_fi_tpm_test_header_ok`) so the decision can be measured without
+restructuring production logic.
+
+Both CI coverage jobs gate at 90%: `MCDC_MIN=90` for Linux and
+`-MinMcdc 90` for Windows, so a regression below the documented totals fails
+CI.

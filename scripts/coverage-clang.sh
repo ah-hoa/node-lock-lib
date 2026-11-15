@@ -26,6 +26,11 @@ LLVM_COV="${LLVM_COV:-llvm-cov}"
 LLVM_PROFDATA="${LLVM_PROFDATA:-llvm-profdata}"
 JOBS="${JOBS:-$(nproc 2>/dev/null || echo 2)}"
 IGNORE='(tests/|third_party/)'
+# The real TPM backend is included when tpm2-tss is available.  Point the
+# build at a software TPM (swtpm) with NODELOCK_TPM_TCTI, e.g.
+#   NODELOCK_TPM_TCTI='swtpm:host=127.0.0.1,port=2321' ./scripts/coverage-clang.sh
+NODELOCK_TPM="${NODELOCK_TPM:-ON}"
+NODELOCK_TPM_TCTI="${NODELOCK_TPM_TCTI:-}"
 
 rm -rf "$PROF_DIR"
 mkdir -p "$PROF_DIR"
@@ -36,7 +41,9 @@ cmake -S "$ROOT" -B "$BUILD_DIR" -G Ninja \
     -DCMAKE_CXX_COMPILER="$CXX" \
     -DNODELOCK_CRYPTO=monocypher \
     -DNODELOCK_COVERAGE=ON \
-    -DNODELOCK_FAULT_INJECTION=ON
+    -DNODELOCK_FAULT_INJECTION=ON \
+    -DNODELOCK_TPM="$NODELOCK_TPM" \
+    -DNODELOCK_TPM_TCTI="$NODELOCK_TPM_TCTI"
 
 cmake --build "$BUILD_DIR" -j "$JOBS"
 
