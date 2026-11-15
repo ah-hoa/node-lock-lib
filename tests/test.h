@@ -148,6 +148,8 @@ void test_platform_machine(void);
 void test_platform_files(void);
 void test_platform_protect(void);
 void test_platform_anchor(void);
+void test_windows_fi_platform(void);
+void test_windows_fi_tpm(void);
 
 void test_mcdc_base64(void);
 void test_mcdc_tlv(void);

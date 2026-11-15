@@ -40,6 +40,48 @@ static nl_status nl_win_error(DWORD err) {
     }
 }
 
+/* Thin wrappers so fault injection can force the exact Win32 call to fail or
+ * report a short transfer without changing the surrounding condition. */
+static BOOL nl_win_read(HANDLE h, LPVOID buf, DWORD len, LPDWORD read) {
+#ifdef NODELOCK_FAULT_INJECTION
+    if (nl_fi_should_fail(NL_FI_WIN_READFILE, NULL)) {
+        SetLastError(ERROR_IO_DEVICE);
+        return FALSE;
+    }
+    if (nl_fi_should_fail(NL_FI_WIN_READFILE_SHORT, NULL)) {
+        *read = 0;
+        SetLastError(ERROR_SUCCESS);
+        return TRUE;
+    }
+#endif
+    return ReadFile(h, buf, len, read, NULL);
+}
+
+static BOOL nl_win_write(HANDLE h, const void *data, DWORD len,
+                         LPDWORD written) {
+#ifdef NODELOCK_FAULT_INJECTION
+    if (nl_fi_should_fail(NL_FI_WIN_WRITEFILE, NULL)) {
+        SetLastError(ERROR_IO_DEVICE);
+        return FALSE;
+    }
+    if (nl_fi_should_fail(NL_FI_WIN_WRITEFILE_SHORT, NULL)) {
+        *written = len == 0 ? 0 : len - 1u;
+        return TRUE;
+    }
+#endif
+    return WriteFile(h, data, len, written, NULL);
+}
+
+static BOOL nl_win_flush(HANDLE h) {
+#ifdef NODELOCK_FAULT_INJECTION
+    if (nl_fi_should_fail(NL_FI_WIN_FLUSH, NULL)) {
+        SetLastError(ERROR_IO_DEVICE);
+        return FALSE;
+    }
+#endif
+    return FlushFileBuffers(h);
+}
+
 nl_status nl_platform_init(void) { return NL_OK; }
 
 nl_status nl_platform_random(void *buf, size_t len) {
@@ -90,11 +132,11 @@ static nl_status nl_win_build_app_dir(const char *base, const char *app_name,
     if (base == NULL) {
         return NL_E_NOT_FOUND;
     }
-    n = snprintf(root, sizeof(root), "%s\\NodeLock", base);
+    n = NL_SNPRINTF(root, sizeof(root), "%s\\NodeLock", base);
     if (n < 0 || (size_t)n >= sizeof(root)) {
         return NL_E_BUFFER_TOO_SMALL;
     }
-    n = snprintf(app, sizeof(app), "%s\\%s", root, app_name);
+    n = NL_SNPRINTF(app, sizeof(app), "%s\\%s", root, app_name);
     if (n < 0 || (size_t)n >= sizeof(app)) {
         return NL_E_BUFFER_TOO_SMALL;
     }
@@ -214,7 +256,7 @@ nl_status nl_platform_read_file(const char *path, uint8_t **data,
         return NL_E_IO;
     }
 #endif
-    if (!ReadFile(h, buf, (DWORD)size.QuadPart, &read, NULL) ||
+    if (!nl_win_read(h, buf, (DWORD)size.QuadPart, &read) ||
         (LONGLONG)read != size.QuadPart) {
         DWORD err = GetLastError();
         free(buf);
@@ -243,8 +285,8 @@ nl_status nl_platform_write_file(const char *path, const uint8_t *data,
         return NL_E_IO;
     }
 #endif
-    n = snprintf(temp, sizeof(temp), "%s.tmp.%lu", path,
-                 (unsigned long)GetCurrentProcessId());
+    n = NL_SNPRINTF(temp, sizeof(temp), "%s.tmp.%lu", path,
+                    (unsigned long)GetCurrentProcessId());
     if (n < 0 || (size_t)n >= sizeof(temp)) {
         return NL_E_BUFFER_TOO_SMALL;
     }
@@ -260,8 +302,9 @@ nl_status nl_platform_write_file(const char *path, const uint8_t *data,
         return NL_E_IO;
     }
 #endif
-    if (len != 0 && (!WriteFile(h, data, (DWORD)len, &written, NULL) ||
-                     (size_t)written != len)) {
+    if (len != 0 &&
+        (!nl_win_write(h, data, (DWORD)len, &written) ||
+         (size_t)written != len)) {
         st = NL_E_IO;
     }
 #ifdef NODELOCK_FAULT_INJECTION
@@ -269,7 +312,7 @@ nl_status nl_platform_write_file(const char *path, const uint8_t *data,
         st = NL_E_IO;
     }
 #endif
-    if (st == NL_OK && !FlushFileBuffers(h)) {
+    if (st == NL_OK && !nl_win_flush(h)) {
         st = NL_E_IO;
     }
     CloseHandle(h);
@@ -425,7 +468,7 @@ static int nl_win_anchor_key_open(const char *app_name, HKEY *out_key,
     int n;
     size_t i;
 
-    n = snprintf(name, sizeof(name), "%s", app_name);
+    n = NL_SNPRINTF(name, sizeof(name), "%s", app_name);
     if (n < 0 || (size_t)n >= sizeof(name) || name[0] == '\0') {
         return 0;
     }
@@ -435,7 +478,7 @@ static int nl_win_anchor_key_open(const char *app_name, HKEY *out_key,
             name[i] = '_';
         }
     }
-    n = snprintf(path, sizeof(path), "Software\\NodeLock\\Anchor\\%s", name);
+    n = NL_SNPRINTF(path, sizeof(path), "Software\\NodeLock\\Anchor\\%s", name);
     if (n < 0 || (size_t)n >= sizeof(path)) {
         return 0;
     }
@@ -510,6 +553,22 @@ nl_status nl_platform_anchor_read(const char *app_name,
 static int nl_win_reg_string(HKEY root, const char *subkey, const char *value,
                              char *out, size_t cap) {
     DWORD size = (DWORD)cap;
+#ifdef NODELOCK_FAULT_INJECTION
+    {
+        const char *override = NULL;
+        int mode = nl_fi_win_reg_lookup(value, &override);
+        if (mode == 1) {
+            return 0;
+        }
+        if (mode == 2) {
+            snprintf(out, cap, "%s", override);
+            return 1;
+        }
+    }
+    if (nl_fi_should_fail(NL_FI_WIN_REG, value)) {
+        return 0;
+    }
+#endif
     if (RegGetValueA(root, subkey, value, RRF_RT_REG_SZ, NULL, out, &size) !=
         ERROR_SUCCESS) {
         return 0;
@@ -524,6 +583,27 @@ static int nl_win_smbios_uuid(char *out, size_t cap) {
     DWORD offset;
     int found = 0;
 
+#ifdef NODELOCK_FAULT_INJECTION
+    {
+        const uint8_t *injected = NULL;
+        size_t injected_len = 0;
+        if (nl_fi_win_firmware_lookup(&injected, &injected_len)) {
+            if (injected_len < 8u || injected_len > 0xFFFFFFFFu) {
+                return 0;
+            }
+            size = (DWORD)injected_len;
+            buf = (BYTE *)malloc(size);
+            if (buf == NULL) {
+                return 0;
+            }
+            memcpy(buf, injected, size);
+            goto parsed;
+        }
+    }
+    if (nl_fi_should_fail(NL_FI_WIN_FIRMWARE, NULL)) {
+        return 0;
+    }
+#endif
     size = GetSystemFirmwareTable('RSMB', 0, NULL, 0);
     if (size < 8) {
         return 0;
@@ -536,6 +616,9 @@ static int nl_win_smbios_uuid(char *out, size_t cap) {
         free(buf);
         return 0;
     }
+#ifdef NODELOCK_FAULT_INJECTION
+parsed:
+#endif
     length = *(DWORD *)(buf + 4);
     offset = 8u;
     if (length > size - 8u) {
@@ -610,7 +693,7 @@ static int nl_win_cpu_id(char *out, size_t cap) {
         HKEY_LOCAL_MACHINE,
         "HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", "Identifier",
         ident, sizeof(ident));
-    n = snprintf(out, cap, "%s|%s", name, ident);
+    n = NL_SNPRINTF(out, cap, "%s|%s", name, ident);
     if (n < 0) {
         return 0;
     }
@@ -683,6 +766,11 @@ static int nl_win_vm_detected(void) {
 
 int nl_platform_cpu_hypervisor(void) {
     int regs[4] = {0, 0, 0, 0};
+#ifdef NODELOCK_FAULT_INJECTION
+    if (nl_fi_cpu_override() >= 0) {
+        return nl_fi_cpu_override();
+    }
+#endif
     __cpuid(regs, 1);
     return (regs[2] & (1 << 31)) != 0 ? 1 : 0;
 }

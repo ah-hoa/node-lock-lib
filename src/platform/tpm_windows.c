@@ -37,6 +37,127 @@
 #define NL_TPM_SEAL_MAGIC_LEN 4u
 #define NL_TPM_SEAL_HEADER_LEN (NL_TPM_SEAL_MAGIC_LEN + NL_CRYPTO_HASH_BYTES)
 
+#ifdef NODELOCK_FAULT_INJECTION
+#define NL_TPM_FAKE_PROV ((NCRYPT_PROV_HANDLE)(ULONG_PTR)0x4E4C5052u)
+#define NL_TPM_FAKE_KEY ((NCRYPT_KEY_HANDLE)(ULONG_PTR)0x4E4C4B59u)
+
+static int nl_tpm_fake_handle(NCRYPT_HANDLE handle) {
+    return handle == (NCRYPT_HANDLE)NL_TPM_FAKE_PROV ||
+           handle == (NCRYPT_HANDLE)NL_TPM_FAKE_KEY;
+}
+#endif
+
+static void nl_tpm_free(NCRYPT_HANDLE handle) {
+    if (handle == 0) {
+        return;
+    }
+#ifdef NODELOCK_FAULT_INJECTION
+    if (nl_tpm_fake_handle(handle)) {
+        return;
+    }
+#endif
+    NCryptFreeObject(handle);
+}
+
+static SECURITY_STATUS nl_tpm_get_property(NCRYPT_PROV_HANDLE prov,
+                                           LPCWSTR name, PBYTE buf,
+                                           DWORD buf_len, DWORD *result,
+                                           DWORD flags) {
+#ifdef NODELOCK_FAULT_INJECTION
+    const uint8_t *data = NULL;
+    size_t len = 0;
+    if (nl_fi_should_fail(NL_FI_WIN_NCRYPT_PROPERTY, NULL)) {
+        return (SECURITY_STATUS)NTE_FAIL;
+    }
+    if (nl_fi_win_ncrypt_property_lookup(&data, &len)) {
+        if (buf == NULL) {
+            if (result != NULL) {
+                *result = (DWORD)len;
+            }
+            return ERROR_SUCCESS;
+        }
+        if ((size_t)buf_len < len) {
+            return (SECURITY_STATUS)NTE_BUFFER_TOO_SMALL;
+        }
+        if (len != 0) {
+            memcpy(buf, data, len);
+        }
+        if (result != NULL) {
+            *result = (DWORD)len;
+        }
+        return ERROR_SUCCESS;
+    }
+    if (nl_fi_win_ncrypt_mock_enabled()) {
+        return (SECURITY_STATUS)NTE_NOT_FOUND;
+    }
+#endif
+    return NCryptGetProperty(prov, name, buf, buf_len, result, flags);
+}
+
+static SECURITY_STATUS nl_tpm_encrypt(NCRYPT_KEY_HANDLE key, PBYTE input,
+                                      DWORD input_len, PBYTE output,
+                                      DWORD output_len, DWORD *needed,
+                                      DWORD flags) {
+#ifdef NODELOCK_FAULT_INJECTION
+    const uint8_t *data = NULL;
+    size_t len = 0;
+    if (nl_fi_should_fail(NL_FI_WIN_NCRYPT_ENCRYPT, NULL)) {
+        return (SECURITY_STATUS)NTE_FAIL;
+    }
+    if (nl_fi_win_ncrypt_encrypt_lookup(&data, &len)) {
+        if (output == NULL) {
+            *needed = (DWORD)len;
+            return ERROR_SUCCESS;
+        }
+        if ((size_t)output_len < len) {
+            return (SECURITY_STATUS)NTE_BUFFER_TOO_SMALL;
+        }
+        if (len != 0) {
+            memcpy(output, data, len);
+        }
+        *needed = (DWORD)len;
+        return ERROR_SUCCESS;
+    }
+    if (nl_fi_win_ncrypt_mock_enabled()) {
+        return (SECURITY_STATUS)NTE_NOT_FOUND;
+    }
+#endif
+    return NCryptEncrypt(key, input, input_len, NULL, output, output_len,
+                         needed, flags);
+}
+
+static SECURITY_STATUS nl_tpm_decrypt(NCRYPT_KEY_HANDLE key, PBYTE input,
+                                      DWORD input_len, PBYTE output,
+                                      DWORD output_len, DWORD *needed,
+                                      DWORD flags) {
+#ifdef NODELOCK_FAULT_INJECTION
+    const uint8_t *data = NULL;
+    size_t len = 0;
+    if (nl_fi_should_fail(NL_FI_WIN_NCRYPT_DECRYPT, NULL)) {
+        return (SECURITY_STATUS)NTE_FAIL;
+    }
+    if (nl_fi_win_ncrypt_decrypt_lookup(&data, &len)) {
+        if (output == NULL) {
+            *needed = (DWORD)len;
+            return ERROR_SUCCESS;
+        }
+        if ((size_t)output_len < len) {
+            return (SECURITY_STATUS)NTE_BUFFER_TOO_SMALL;
+        }
+        if (len != 0) {
+            memcpy(output, data, len);
+        }
+        *needed = (DWORD)len;
+        return ERROR_SUCCESS;
+    }
+    if (nl_fi_win_ncrypt_mock_enabled()) {
+        return (SECURITY_STATUS)NTE_NOT_FOUND;
+    }
+#endif
+    return NCryptDecrypt(key, input, input_len, NULL, output, output_len,
+                         needed, flags);
+}
+
 static void nl_tpm_seal_header(uint8_t *out, const uint8_t *data, size_t len) {
     memcpy(out, NL_TPM_SEAL_MAGIC, NL_TPM_SEAL_MAGIC_LEN);
     nl_crypto_hash(out + NL_TPM_SEAL_MAGIC_LEN, data, len);
@@ -59,6 +180,15 @@ static SECURITY_STATUS nl_tpm_open(NCRYPT_PROV_HANDLE *prov) {
         return (SECURITY_STATUS)NTE_INVALID_PARAMETER;
     }
     *prov = 0;
+#ifdef NODELOCK_FAULT_INJECTION
+    if (nl_fi_should_fail(NL_FI_WIN_NCRYPT_OPEN, NULL)) {
+        return (SECURITY_STATUS)NTE_FAIL;
+    }
+    if (nl_fi_win_ncrypt_mock_enabled()) {
+        *prov = NL_TPM_FAKE_PROV;
+        return ERROR_SUCCESS;
+    }
+#endif
     return NCryptOpenStorageProvider(prov, MS_PLATFORM_CRYPTO_PROVIDER, 0);
 }
 
@@ -91,8 +221,8 @@ int nl_platform_tpm_available(void) {
     /* Query the size first: newer providers return a UTF-16 description
      * string ("TPM-Version:2.0 ..."), not the documented DWORD, so a fixed
      * 4-byte buffer fails with NTE_BUFFER_TOO_SMALL. */
-    if (NCryptGetProperty(prov, NCRYPT_PCP_PLATFORM_TYPE_PROPERTY, NULL, 0,
-                          &size, 0) == ERROR_SUCCESS &&
+    if (nl_tpm_get_property(prov, NCRYPT_PCP_PLATFORM_TYPE_PROPERTY, NULL, 0,
+                            &size, 0) == ERROR_SUCCESS &&
         size != 0) {
         available = 1;
     } else {
@@ -103,14 +233,14 @@ int nl_platform_tpm_available(void) {
         /* Some providers do not expose the type but still answer EK queries. */
         for (i = 0; i < sizeof(ek) / sizeof(ek[0]) && !available; ++i) {
             size = 0;
-            if (NCryptGetProperty(prov, ek[i], NULL, 0, &size, 0) ==
+            if (nl_tpm_get_property(prov, ek[i], NULL, 0, &size, 0) ==
                     ERROR_SUCCESS &&
                 size != 0) {
                 available = 1;
             }
         }
     }
-    NCryptFreeObject(prov);
+    nl_tpm_free(prov);
     return available;
 }
 
@@ -176,26 +306,26 @@ nl_status nl_platform_tpm_kind(char *out, size_t out_cap) {
     if (nl_tpm_open(&prov) != ERROR_SUCCESS) {
         return NL_E_TPM;
     }
-    if (NCryptGetProperty(prov, NCRYPT_PCP_PLATFORM_TYPE_PROPERTY, NULL, 0,
-                          &size, 0) != ERROR_SUCCESS ||
+    if (nl_tpm_get_property(prov, NCRYPT_PCP_PLATFORM_TYPE_PROPERTY, NULL, 0,
+                            &size, 0) != ERROR_SUCCESS ||
         size == 0) {
-        NCryptFreeObject(prov);
+        nl_tpm_free(prov);
         return NL_E_TPM;
     }
     buf = (BYTE *)malloc(size);
     if (buf == NULL) {
-        NCryptFreeObject(prov);
+        nl_tpm_free(prov);
         return NL_E_NO_MEMORY;
     }
-    if (NCryptGetProperty(prov, NCRYPT_PCP_PLATFORM_TYPE_PROPERTY, buf, size,
-                          &size, 0) != ERROR_SUCCESS) {
+    if (nl_tpm_get_property(prov, NCRYPT_PCP_PLATFORM_TYPE_PROPERTY, buf, size,
+                            &size, 0) != ERROR_SUCCESS) {
         free(buf);
-        NCryptFreeObject(prov);
+        nl_tpm_free(prov);
         return NL_E_TPM;
     }
     st = nl_tpm_kind_from_property(buf, size, out, out_cap);
     free(buf);
-    NCryptFreeObject(prov);
+    nl_tpm_free(prov);
     return st;
 }
 
@@ -224,7 +354,7 @@ nl_status nl_platform_tpm_ek_hash(uint8_t out[NL_HASH_BYTES]) {
     for (i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
         DWORD size = 0;
         PBYTE buf;
-        if (NCryptGetProperty(prov, names[i], NULL, 0, &size, 0) !=
+        if (nl_tpm_get_property(prov, names[i], NULL, 0, &size, 0) !=
                 ERROR_SUCCESS ||
             size < 8u) {
             continue;
@@ -234,7 +364,7 @@ nl_status nl_platform_tpm_ek_hash(uint8_t out[NL_HASH_BYTES]) {
             st = NL_E_NO_MEMORY;
             break;
         }
-        if (NCryptGetProperty(prov, names[i], buf, size, &size, 0) ==
+        if (nl_tpm_get_property(prov, names[i], buf, size, &size, 0) ==
             ERROR_SUCCESS) {
             nl_crypto_hash(out, buf, size);
             SecureZeroMemory(buf, size);
@@ -245,7 +375,7 @@ nl_status nl_platform_tpm_ek_hash(uint8_t out[NL_HASH_BYTES]) {
         SecureZeroMemory(buf, size);
         free(buf);
     }
-    NCryptFreeObject(prov);
+    nl_tpm_free(prov);
     return st;
 }
 
@@ -262,6 +392,15 @@ static nl_status nl_tpm_open_seal_key(NCRYPT_PROV_HANDLE prov,
         return NL_E_INVALID_ARGUMENT;
     }
     *key = 0;
+#ifdef NODELOCK_FAULT_INJECTION
+    if (nl_fi_should_fail(NL_FI_WIN_NCRYPT_KEY, NULL)) {
+        return NL_E_TPM;
+    }
+    if (nl_fi_win_ncrypt_mock_enabled()) {
+        *key = NL_TPM_FAKE_KEY;
+        return NL_OK;
+    }
+#endif
     snprintf(keyname, sizeof(keyname), "NodeLockSeal-%s",
              app_name == NULL ? "default" : app_name);
     nl_tpm_wide(keyname, name, sizeof(name) / sizeof(name[0]));
@@ -279,20 +418,20 @@ static nl_status nl_tpm_open_seal_key(NCRYPT_PROV_HANDLE prov,
     bits = 2048;
     if (NCryptSetProperty(*key, NCRYPT_LENGTH_PROPERTY, (PBYTE)&bits,
                           sizeof(bits), 0) != ERROR_SUCCESS) {
-        NCryptFreeObject(*key);
+        nl_tpm_free(*key);
         *key = 0;
         return NL_E_TPM;
     }
     usage = NCRYPT_PCP_ENCRYPTION_KEY;
     if (NCryptSetProperty(*key, NCRYPT_PCP_KEY_USAGE_POLICY_PROPERTY,
                           (PBYTE)&usage, sizeof(usage), 0) != ERROR_SUCCESS) {
-        NCryptFreeObject(*key);
+        nl_tpm_free(*key);
         *key = 0;
         return NL_E_TPM;
     }
     status = NCryptFinalizeKey(*key, 0);
     if (status != ERROR_SUCCESS) {
-        NCryptFreeObject(*key);
+        nl_tpm_free(*key);
         *key = 0;
         return NL_E_TPM;
     }
@@ -331,51 +470,51 @@ nl_status nl_platform_tpm_seal(const char *app_name, const uint8_t *data,
     }
     st = nl_tpm_open_seal_key(prov, app_name, &key);
     if (st != NL_OK) {
-        NCryptFreeObject(prov);
+        nl_tpm_free(prov);
         return st;
     }
     plain_len = NL_TPM_SEAL_HEADER_LEN + len;
     plain = (uint8_t *)malloc(plain_len);
     if (plain == NULL) {
-        NCryptFreeObject(key);
-        NCryptFreeObject(prov);
+        nl_tpm_free(key);
+        nl_tpm_free(prov);
         return NL_E_NO_MEMORY;
     }
     nl_tpm_seal_header(plain, data, len);
     memcpy(plain + NL_TPM_SEAL_HEADER_LEN, data, len);
     /* The platform crypto provider's TPM RSA key implements RSAES-PKCS1-v1_5
      * only; NCRYPT_PAD_OAEP_FLAG is rejected with NTE_INVALID_PARAMETER. */
-    if (NCryptEncrypt(key, plain, (DWORD)plain_len, NULL, NULL, 0, &needed,
-                      NCRYPT_PAD_PKCS1_FLAG) != ERROR_SUCCESS) {
+    if (nl_tpm_encrypt(key, plain, (DWORD)plain_len, NULL, 0, &needed,
+                       NCRYPT_PAD_PKCS1_FLAG) != ERROR_SUCCESS) {
         SecureZeroMemory(plain, plain_len);
         free(plain);
-        NCryptFreeObject(key);
-        NCryptFreeObject(prov);
+        nl_tpm_free(key);
+        nl_tpm_free(prov);
         return NL_E_TPM;
     }
     buf = (uint8_t *)malloc(needed);
     if (buf == NULL) {
         SecureZeroMemory(plain, plain_len);
         free(plain);
-        NCryptFreeObject(key);
-        NCryptFreeObject(prov);
+        nl_tpm_free(key);
+        nl_tpm_free(prov);
         return NL_E_NO_MEMORY;
     }
     alloc_len = needed;
-    if (NCryptEncrypt(key, plain, (DWORD)plain_len, NULL, buf, alloc_len,
-                      &needed, NCRYPT_PAD_PKCS1_FLAG) != ERROR_SUCCESS) {
+    if (nl_tpm_encrypt(key, plain, (DWORD)plain_len, buf, alloc_len, &needed,
+                       NCRYPT_PAD_PKCS1_FLAG) != ERROR_SUCCESS) {
         SecureZeroMemory(plain, plain_len);
         free(plain);
         SecureZeroMemory(buf, alloc_len);
         free(buf);
-        NCryptFreeObject(key);
-        NCryptFreeObject(prov);
+        nl_tpm_free(key);
+        nl_tpm_free(prov);
         return NL_E_TPM;
     }
     SecureZeroMemory(plain, plain_len);
     free(plain);
-    NCryptFreeObject(key);
-    NCryptFreeObject(prov);
+    nl_tpm_free(key);
+    nl_tpm_free(prov);
     *out = buf;
     *out_len = needed;
     return NL_OK;
@@ -413,41 +552,41 @@ nl_status nl_platform_tpm_unseal(const char *app_name, const uint8_t *data,
     }
     st = nl_tpm_open_seal_key(prov, app_name, &key);
     if (st != NL_OK) {
-        NCryptFreeObject(prov);
+        nl_tpm_free(prov);
         return st;
     }
     /* A wrong key or a corrupted blob makes the provider report success with
      * an empty plaintext after PKCS#1 unpadding, so treat a zero-length or
      * header-less result as tampering and fail closed. */
-    if (NCryptDecrypt(key, (PBYTE)data, (DWORD)len, NULL, NULL, 0, &needed,
-                      NCRYPT_PAD_PKCS1_FLAG) != ERROR_SUCCESS ||
+    if (nl_tpm_decrypt(key, (PBYTE)data, (DWORD)len, NULL, 0, &needed,
+                       NCRYPT_PAD_PKCS1_FLAG) != ERROR_SUCCESS ||
         needed < NL_TPM_SEAL_HEADER_LEN) {
-        NCryptFreeObject(key);
-        NCryptFreeObject(prov);
+        nl_tpm_free(key);
+        nl_tpm_free(prov);
         return NL_E_TPM;
     }
     buf = (uint8_t *)malloc(needed);
     if (buf == NULL) {
-        NCryptFreeObject(key);
-        NCryptFreeObject(prov);
+        nl_tpm_free(key);
+        nl_tpm_free(prov);
         return NL_E_NO_MEMORY;
     }
     alloc_len = needed;
-    if (NCryptDecrypt(key, (PBYTE)data, (DWORD)len, NULL, buf, alloc_len,
-                      &needed, NCRYPT_PAD_PKCS1_FLAG) != ERROR_SUCCESS ||
+    if (nl_tpm_decrypt(key, (PBYTE)data, (DWORD)len, buf, alloc_len, &needed,
+                       NCRYPT_PAD_PKCS1_FLAG) != ERROR_SUCCESS ||
         !nl_tpm_seal_header_ok(buf, needed, &payload_len)) {
         SecureZeroMemory(buf, alloc_len);
         free(buf);
-        NCryptFreeObject(key);
-        NCryptFreeObject(prov);
+        nl_tpm_free(key);
+        nl_tpm_free(prov);
         return NL_E_TPM;
     }
     payload = (uint8_t *)malloc(payload_len == 0 ? 1u : payload_len);
     if (payload == NULL) {
         SecureZeroMemory(buf, alloc_len);
         free(buf);
-        NCryptFreeObject(key);
-        NCryptFreeObject(prov);
+        nl_tpm_free(key);
+        nl_tpm_free(prov);
         return NL_E_NO_MEMORY;
     }
     if (payload_len != 0) {
@@ -455,11 +594,28 @@ nl_status nl_platform_tpm_unseal(const char *app_name, const uint8_t *data,
     }
     SecureZeroMemory(buf, alloc_len);
     free(buf);
-    NCryptFreeObject(key);
-    NCryptFreeObject(prov);
+    nl_tpm_free(key);
+    nl_tpm_free(prov);
     *out = payload;
     *out_len = payload_len;
     return NL_OK;
 }
+
+#ifdef NODELOCK_FAULT_INJECTION
+/* Test-only entry points for the pure decision helpers above. */
+int nl_fi_tpm_test_header_ok(const void *in, size_t len, size_t *payload_len) {
+    return nl_tpm_seal_header_ok((const uint8_t *)in, len, payload_len);
+}
+
+void nl_fi_tpm_test_wide(const char *in, void *out, size_t out_cap) {
+    nl_tpm_wide(in, (wchar_t *)out, out_cap);
+}
+
+int nl_fi_tpm_test_kind(const void *buf, size_t size, char *out,
+                        size_t out_cap) {
+    return (int)nl_tpm_kind_from_property((const BYTE *)buf, (DWORD)size, out,
+                                          out_cap);
+}
+#endif
 
 #endif /* _WIN32 */

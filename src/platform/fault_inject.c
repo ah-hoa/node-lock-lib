@@ -23,6 +23,24 @@ typedef struct nl_fi_file {
     int used;
 } nl_fi_file;
 
+#if defined(_WIN32)
+#define NL_FI_WIN_REG_MAX 8
+#define NL_FI_WIN_REG_VALUE_MAX 512
+
+typedef struct nl_fi_win_reg {
+    char name[64];
+    char value[NL_FI_WIN_REG_VALUE_MAX];
+    int fail;
+    int used;
+} nl_fi_win_reg;
+
+typedef struct nl_fi_win_blob {
+    uint8_t *data;
+    size_t len;
+    int set;
+} nl_fi_win_blob;
+#endif
+
 static struct {
     int tpm_available; /* -1: real probe */
     int cpu_override;  /* -1: real CPUID probe */
@@ -37,6 +55,14 @@ static struct {
     int time_set;
     int64_t time_value;
     nl_fi_file files[NL_FI_MAX_FILES];
+#if defined(_WIN32)
+    nl_fi_win_reg reg[NL_FI_WIN_REG_MAX];
+    nl_fi_win_blob firmware;
+    nl_fi_win_blob ncrypt_property;
+    nl_fi_win_blob ncrypt_encrypt;
+    nl_fi_win_blob ncrypt_decrypt;
+    int ncrypt_mock;
+#endif
 } g_fi = {-1};
 
 static int fi_copy(char *dst, size_t cap, const char *src) {
@@ -71,6 +97,186 @@ void nl_fi_clear_files(void) {
     }
 }
 
+#if defined(_WIN32)
+static void fi_win_blob_clear(nl_fi_win_blob *blob) {
+    free(blob->data);
+    blob->data = NULL;
+    blob->len = 0;
+    blob->set = 0;
+}
+
+static int fi_win_blob_set(nl_fi_win_blob *blob, const void *data, size_t len) {
+    uint8_t *copy;
+    fi_win_blob_clear(blob);
+    if (data == NULL && len != 0) {
+        return -1;
+    }
+    copy = (uint8_t *)malloc(len == 0 ? 1u : len);
+    if (copy == NULL) {
+        return -1;
+    }
+    if (len != 0) {
+        memcpy(copy, data, len);
+    }
+    blob->data = copy;
+    blob->len = len;
+    blob->set = 1;
+    return 0;
+}
+
+void nl_fi_win_reg_set(const char *value_name, const char *value) {
+    size_t i;
+    size_t slot = NL_FI_WIN_REG_MAX;
+    size_t len;
+    if (value_name == NULL) {
+        return;
+    }
+    for (i = 0; i < NL_FI_WIN_REG_MAX; ++i) {
+        if (g_fi.reg[i].used &&
+            strcmp(g_fi.reg[i].name, value_name) == 0) {
+            slot = i;
+            break;
+        }
+        if (!g_fi.reg[i].used && slot == NL_FI_WIN_REG_MAX) {
+            slot = i;
+        }
+    }
+    if (slot == NL_FI_WIN_REG_MAX) {
+        return;
+    }
+    memset(&g_fi.reg[slot], 0, sizeof(g_fi.reg[slot]));
+    len = strlen(value_name);
+    if (len >= sizeof(g_fi.reg[slot].name)) {
+        len = sizeof(g_fi.reg[slot].name) - 1u;
+    }
+    memcpy(g_fi.reg[slot].name, value_name, len);
+    g_fi.reg[slot].name[len] = '\0';
+    g_fi.reg[slot].used = 1;
+    if (value == NULL) {
+        g_fi.reg[slot].fail = 1;
+        return;
+    }
+    len = strlen(value);
+    if (len >= sizeof(g_fi.reg[slot].value)) {
+        len = sizeof(g_fi.reg[slot].value) - 1u;
+    }
+    memcpy(g_fi.reg[slot].value, value, len);
+    g_fi.reg[slot].value[len] = '\0';
+}
+
+void nl_fi_win_reg_clear(void) {
+    memset(g_fi.reg, 0, sizeof(g_fi.reg));
+}
+
+int nl_fi_win_reg_lookup(const char *value_name, const char **value) {
+    size_t i;
+    if (value_name == NULL) {
+        return 0;
+    }
+    for (i = 0; i < NL_FI_WIN_REG_MAX; ++i) {
+        if (g_fi.reg[i].used &&
+            strcmp(g_fi.reg[i].name, value_name) == 0) {
+            if (g_fi.reg[i].fail) {
+                return 1;
+            }
+            if (value != NULL) {
+                *value = g_fi.reg[i].value;
+            }
+            return 2;
+        }
+    }
+    return 0;
+}
+
+void nl_fi_win_firmware_set(const void *data, size_t len) {
+    (void)fi_win_blob_set(&g_fi.firmware, data, len);
+}
+
+void nl_fi_win_firmware_clear(void) { fi_win_blob_clear(&g_fi.firmware); }
+
+int nl_fi_win_firmware_lookup(const uint8_t **data, size_t *len) {
+    if (!g_fi.firmware.set) {
+        return 0;
+    }
+    if (data != NULL) {
+        *data = g_fi.firmware.data;
+    }
+    if (len != NULL) {
+        *len = g_fi.firmware.len;
+    }
+    return 1;
+}
+
+void nl_fi_win_ncrypt_mock(int enabled) {
+    g_fi.ncrypt_mock = enabled != 0;
+}
+
+int nl_fi_win_ncrypt_mock_enabled(void) { return g_fi.ncrypt_mock; }
+
+void nl_fi_win_ncrypt_property_set(const void *data, size_t len) {
+    (void)fi_win_blob_set(&g_fi.ncrypt_property, data, len);
+}
+
+void nl_fi_win_ncrypt_property_clear(void) {
+    fi_win_blob_clear(&g_fi.ncrypt_property);
+}
+
+int nl_fi_win_ncrypt_property_lookup(const uint8_t **data, size_t *len) {
+    if (!g_fi.ncrypt_property.set) {
+        return 0;
+    }
+    if (data != NULL) {
+        *data = g_fi.ncrypt_property.data;
+    }
+    if (len != NULL) {
+        *len = g_fi.ncrypt_property.len;
+    }
+    return 1;
+}
+
+void nl_fi_win_ncrypt_encrypt_set(const void *data, size_t len) {
+    (void)fi_win_blob_set(&g_fi.ncrypt_encrypt, data, len);
+}
+
+void nl_fi_win_ncrypt_encrypt_clear(void) {
+    fi_win_blob_clear(&g_fi.ncrypt_encrypt);
+}
+
+int nl_fi_win_ncrypt_encrypt_lookup(const uint8_t **data, size_t *len) {
+    if (!g_fi.ncrypt_encrypt.set) {
+        return 0;
+    }
+    if (data != NULL) {
+        *data = g_fi.ncrypt_encrypt.data;
+    }
+    if (len != NULL) {
+        *len = g_fi.ncrypt_encrypt.len;
+    }
+    return 1;
+}
+
+void nl_fi_win_ncrypt_decrypt_set(const void *data, size_t len) {
+    (void)fi_win_blob_set(&g_fi.ncrypt_decrypt, data, len);
+}
+
+void nl_fi_win_ncrypt_decrypt_clear(void) {
+    fi_win_blob_clear(&g_fi.ncrypt_decrypt);
+}
+
+int nl_fi_win_ncrypt_decrypt_lookup(const uint8_t **data, size_t *len) {
+    if (!g_fi.ncrypt_decrypt.set) {
+        return 0;
+    }
+    if (data != NULL) {
+        *data = g_fi.ncrypt_decrypt.data;
+    }
+    if (len != NULL) {
+        *len = g_fi.ncrypt_decrypt.len;
+    }
+    return 1;
+}
+#endif /* _WIN32 */
+
 void nl_fi_reset(void) {
     memset(g_fi.fail_left, 0, sizeof(g_fi.fail_left));
     memset(g_fi.fail_errno, 0, sizeof(g_fi.fail_errno));
@@ -85,6 +291,14 @@ void nl_fi_reset(void) {
     g_fi.time_value = 0;
     g_fi.tpm_available = -1;
     nl_fi_clear_files();
+#if defined(_WIN32)
+    nl_fi_win_reg_clear();
+    nl_fi_win_firmware_clear();
+    nl_fi_win_ncrypt_property_clear();
+    nl_fi_win_ncrypt_encrypt_clear();
+    nl_fi_win_ncrypt_decrypt_clear();
+    g_fi.ncrypt_mock = 0;
+#endif
 }
 
 void nl_fi_fail(nl_fi_op op, int errno_value, int count) {

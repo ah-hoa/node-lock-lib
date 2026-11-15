@@ -39,6 +39,21 @@ typedef enum nl_fi_op {
     NL_FI_SNPRINTF_TRUNC,
     NL_FI_READ_ZERO,
     NL_FI_WRITE_ZERO,
+    /* Windows platform and CNG/TPM seams.  These are separate from the
+     * POSIX file operations above so tests can target the exact API call
+     * without disturbing the surrounding file path. */
+    NL_FI_WIN_REG,
+    NL_FI_WIN_FIRMWARE,
+    NL_FI_WIN_READFILE,
+    NL_FI_WIN_READFILE_SHORT,
+    NL_FI_WIN_WRITEFILE,
+    NL_FI_WIN_WRITEFILE_SHORT,
+    NL_FI_WIN_FLUSH,
+    NL_FI_WIN_NCRYPT_OPEN,
+    NL_FI_WIN_NCRYPT_PROPERTY,
+    NL_FI_WIN_NCRYPT_KEY,
+    NL_FI_WIN_NCRYPT_ENCRYPT,
+    NL_FI_WIN_NCRYPT_DECRYPT,
     NL_FI_OP_COUNT
 } nl_fi_op;
 
@@ -114,6 +129,50 @@ int nl_fi_tpm_seal_fake(const uint8_t *data, size_t len, uint8_t **out,
                         size_t *out_len);
 int nl_fi_tpm_unseal_fake(const uint8_t *data, size_t len, uint8_t **out,
                           size_t *out_len);
+
+#if defined(__linux__)
+/* Direct access to the Linux small-file reader's real-file trimming path. */
+int nl_fi_linux_read_small(const char *path, char *out, size_t cap);
+#endif
+
+#if defined(_WIN32)
+/* --- Windows platform seams ------------------------------------------ */
+
+/* Override a registry string read by value name.  value == NULL forces the
+ * read to fail; any other string is returned verbatim. */
+void nl_fi_win_reg_set(const char *value_name, const char *value);
+void nl_fi_win_reg_clear(void);
+/* 0 = no override, 1 = force failure, 2 = return *value. */
+int nl_fi_win_reg_lookup(const char *value_name, const char **value);
+
+/* Replace the SMBIOS firmware table seen by the machine collector. */
+void nl_fi_win_firmware_set(const void *data, size_t len);
+void nl_fi_win_firmware_clear(void);
+int nl_fi_win_firmware_lookup(const uint8_t **data, size_t *len);
+
+/* Drive the CNG platform provider without a real TPM.  When enabled the
+ * TPM layer uses fake provider/key handles and answers property/decrypt
+ * queries from the injected blobs below. */
+void nl_fi_win_ncrypt_mock(int enabled);
+int nl_fi_win_ncrypt_mock_enabled(void);
+
+void nl_fi_win_ncrypt_property_set(const void *data, size_t len);
+void nl_fi_win_ncrypt_property_clear(void);
+int nl_fi_win_ncrypt_property_lookup(const uint8_t **data, size_t *len);
+
+void nl_fi_win_ncrypt_encrypt_set(const void *data, size_t len);
+void nl_fi_win_ncrypt_encrypt_clear(void);
+int nl_fi_win_ncrypt_encrypt_lookup(const uint8_t **data, size_t *len);
+
+void nl_fi_win_ncrypt_decrypt_set(const void *data, size_t len);
+void nl_fi_win_ncrypt_decrypt_clear(void);
+int nl_fi_win_ncrypt_decrypt_lookup(const uint8_t **data, size_t *len);
+
+/* Direct access to the Windows TPM helpers' pure decision logic. */
+int nl_fi_tpm_test_header_ok(const void *in, size_t len, size_t *payload_len);
+void nl_fi_tpm_test_wide(const char *in, void *out, size_t out_cap);
+int nl_fi_tpm_test_kind(const void *buf, size_t size, char *out, size_t out_cap);
+#endif /* _WIN32 */
 
 #ifdef __cplusplus
 }

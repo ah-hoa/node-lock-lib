@@ -114,6 +114,8 @@ static const test_case tests[] = {
     {"platform_files", test_platform_files},
     {"platform_protect", test_platform_protect},
     {"platform_anchor", test_platform_anchor},
+    {"windows_fi_platform", test_windows_fi_platform},
+    {"windows_fi_tpm", test_windows_fi_tpm},
     {"mcdc_base64", test_mcdc_base64},
     {"mcdc_tlv", test_mcdc_tlv},
     {"mcdc_policy", test_mcdc_policy},

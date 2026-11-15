@@ -249,6 +249,7 @@ if(NODELOCK_BUILD_TESTS)
         tests/test_sign.c
         tests/test_store.c
         tests/test_platform.c
+        tests/test_windows_fi.c
         tests/test_mcdc.c
         tests/test_mcdc_more.c
         tests/test_mcdc_round3.c
