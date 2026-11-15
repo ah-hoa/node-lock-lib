@@ -294,7 +294,7 @@ void test_platform_protect(void) {
 
     nl_free(protected_data);
 
-#if !defined(_WIN32)
+#if !defined(_WIN32) && !defined(NODELOCK_TPM)
     /* On Linux without a TPM the fallback is a plain copies with no
      * integrity protection; the method byte is still checked. */
     CHECK_STATUS(nl_platform_protect("app", plain, 0u, &protected_data,
@@ -308,6 +308,55 @@ void test_platform_protect(void) {
     nl_free(back);
     back = NULL;
     nl_free(protected_data);
+#endif
+}
+
+void test_platform_tpm_required(void) {
+#if defined(NODELOCK_TPM) && defined(NODELOCK_FAULT_INJECTION)
+    nl_machine machine;
+    uint8_t payload[4] = {1, 2, 3, 4};
+    uint8_t plain_record[1] = {0};
+    uint8_t *prot = NULL;
+    uint8_t *back = NULL;
+    size_t prot_len = 0;
+    size_t back_len = 0;
+
+    /* With NODELOCK_TPM the library must fail closed, not fall back. */
+    nl_fi_set_tpm_available(0);
+    CHECK_STATUS(nl_platform_init(), NL_E_TPM);
+    CHECK_STATUS(nl_init(), NL_E_TPM);
+    CHECK_STATUS(nl_machine_collect(&machine, 0), NL_E_TPM);
+    /* An explicit opt-out from the TPM fingerprint part is still allowed. */
+    CHECK_STATUS(nl_machine_collect(&machine, NL_MACHINE_FLAG_SKIP_TPM),
+                 NL_OK);
+    CHECK_STATUS(nl_platform_protect("app", payload, sizeof(payload), &prot,
+                                     &prot_len),
+                 NL_E_TPM);
+    CHECK(prot == NULL);
+    CHECK_STATUS(nl_platform_unprotect("app", plain_record,
+                                       sizeof(plain_record), &back,
+                                       &back_len),
+                 NL_E_TPM);
+    CHECK(back == NULL);
+
+    /* The same operations succeed once a TPM is available. */
+    nl_fi_set_tpm_available(1);
+    CHECK_STATUS(nl_platform_init(), NL_OK);
+    CHECK_STATUS(nl_init(), NL_OK);
+    CHECK_STATUS(nl_machine_collect(&machine, 0), NL_OK);
+    CHECK_INT(machine.tpm_available, 1);
+    CHECK_STATUS(nl_platform_protect("app", payload, sizeof(payload), &prot,
+                                     &prot_len),
+                 NL_OK);
+    CHECK(prot != NULL && prot_len > 1u && prot[0] == 1u);
+    CHECK_STATUS(nl_platform_unprotect("app", prot, prot_len, &back,
+                                       &back_len),
+                 NL_OK);
+    CHECK_INT(back_len, sizeof(payload));
+    CHECK(back != NULL && memcmp(back, payload, sizeof(payload)) == 0);
+    nl_free(prot);
+    nl_free(back);
+    nl_fi_set_tpm_available(-1);
 #endif
 }
 

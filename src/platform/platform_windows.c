@@ -82,7 +82,15 @@ static BOOL nl_win_flush(HANDLE h) {
     return FlushFileBuffers(h);
 }
 
-nl_status nl_platform_init(void) { return NL_OK; }
+nl_status nl_platform_tpm_require(void) {
+#if defined(NODELOCK_TPM)
+    return nl_platform_tpm_available() ? NL_OK : NL_E_TPM;
+#else
+    return NL_OK;
+#endif
+}
+
+nl_status nl_platform_init(void) { return nl_platform_tpm_require(); }
 
 nl_status nl_platform_random(void *buf, size_t len) {
     if (buf == NULL && len != 0) {
@@ -420,6 +428,12 @@ nl_status nl_platform_protect(const char *app_name, const uint8_t *data,
     }
     *out = NULL;
     *out_len = 0;
+#if defined(NODELOCK_TPM)
+    st = nl_platform_tpm_require();
+    if (st != NL_OK) {
+        return st;
+    }
+#endif
     if (nl_platform_tpm_available()) {
         uint8_t *sealed = NULL;
         size_t sealed_len = 0;
@@ -437,8 +451,16 @@ nl_status nl_platform_protect(const char *app_name, const uint8_t *data,
             *out_len = 1u + sealed_len;
             return NL_OK;
         }
+#if defined(NODELOCK_TPM)
+        /* Mandatory TPM builds fail closed instead of downgrading to DPAPI. */
+        return st;
+#endif
     }
+#if defined(NODELOCK_TPM)
+    return NL_E_TPM;
+#else
     return nl_win_dpapi_protect(data, len, out, out_len);
+#endif
 }
 
 nl_status nl_platform_unprotect(const char *app_name, const uint8_t *data,
@@ -449,12 +471,25 @@ nl_status nl_platform_unprotect(const char *app_name, const uint8_t *data,
     }
     *out = NULL;
     *out_len = 0;
+#if defined(NODELOCK_TPM)
+    {
+        nl_status st = nl_platform_tpm_require();
+        if (st != NL_OK) {
+            return st;
+        }
+    }
+#endif
     if (data[0] == 1u) {
         return nl_platform_tpm_unseal(app_name, data + 1u, len - 1u, out,
                                       out_len);
     }
     if (data[0] == 0u) {
+#if defined(NODELOCK_TPM)
+        /* Mandatory TPM builds reject legacy DPAPI records. */
+        return NL_E_TPM;
+#else
         return nl_win_dpapi_unprotect(data + 1u, len - 1u, out, out_len);
+#endif
     }
     return NL_E_MALFORMED;
 }
@@ -833,5 +868,75 @@ nl_status nl_platform_collect_parts(nl_machine *machine, uint32_t flags) {
     }
     return NL_OK;
 }
+
+#if !defined(NODELOCK_TPM)
+/* NODELOCK_TPM=OFF: no CNG/TPM backend is compiled.  The fake backend is
+ * still available to fault-injection tests. */
+int nl_platform_tpm_available(void) {
+#ifdef NODELOCK_FAULT_INJECTION
+    if (nl_fi_tpm_override() >= 0) {
+        return nl_fi_tpm_available_value();
+    }
+#endif
+    return 0;
+}
+
+nl_status nl_platform_tpm_kind(char *out, size_t out_cap) {
+    if (out == NULL || out_cap == 0) {
+        return NL_E_INVALID_ARGUMENT;
+    }
+    out[0] = '\0';
+#ifdef NODELOCK_FAULT_INJECTION
+    if (nl_fi_tpm_override() > 0) {
+        return nl_fi_tpm_kind_fake(out, out_cap);
+    }
+#endif
+    return NL_E_UNSUPPORTED;
+}
+
+nl_status nl_platform_tpm_ek_hash(uint8_t out[NL_HASH_BYTES]) {
+    if (out == NULL) {
+        return NL_E_INVALID_ARGUMENT;
+    }
+#ifdef NODELOCK_FAULT_INJECTION
+    if (nl_fi_tpm_override() > 0) {
+        return nl_fi_tpm_ek_hash_fake(out);
+    }
+#endif
+    return NL_E_UNSUPPORTED;
+}
+
+nl_status nl_platform_tpm_seal(const char *app_name, const uint8_t *data,
+                               size_t len, uint8_t **out, size_t *out_len) {
+    if (app_name == NULL || data == NULL || out == NULL || out_len == NULL) {
+        return NL_E_INVALID_ARGUMENT;
+    }
+    *out = NULL;
+    *out_len = 0;
+#ifdef NODELOCK_FAULT_INJECTION
+    if (nl_fi_tpm_override() > 0) {
+        return nl_fi_tpm_seal_fake(data, len, out, out_len);
+    }
+#endif
+    (void)len;
+    return NL_E_UNSUPPORTED;
+}
+
+nl_status nl_platform_tpm_unseal(const char *app_name, const uint8_t *data,
+                                 size_t len, uint8_t **out, size_t *out_len) {
+    if (app_name == NULL || data == NULL || out == NULL || out_len == NULL ||
+        len == 0) {
+        return NL_E_INVALID_ARGUMENT;
+    }
+    *out = NULL;
+    *out_len = 0;
+#ifdef NODELOCK_FAULT_INJECTION
+    if (nl_fi_tpm_override() > 0) {
+        return nl_fi_tpm_unseal_fake(data, len, out, out_len);
+    }
+#endif
+    return NL_E_UNSUPPORTED;
+}
+#endif /* !NODELOCK_TPM */
 
 #endif /* _WIN32 */

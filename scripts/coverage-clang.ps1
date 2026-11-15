@@ -135,7 +135,8 @@ try {
         "-DCMAKE_CXX_COMPILER=$clangxx" `
         -DNODELOCK_CRYPTO=monocypher `
         -DNODELOCK_COVERAGE=ON `
-        -DNODELOCK_FAULT_INJECTION=ON
+        -DNODELOCK_FAULT_INJECTION=ON `
+        -DNODELOCK_TPM=ON
     if ($LASTEXITCODE -ne 0) {
         throw "CMake configure failed."
     }

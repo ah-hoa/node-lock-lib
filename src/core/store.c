@@ -1,10 +1,11 @@
 /*
  * NodeLock - local license file and tamper-resistant clock cache.
  *
- * The clock record is machine-bound via nl_platform_protect (DPAPI machine
- * scope on Windows, TPM or 0600 file on Linux).  It only ever stores the
- * highest wall-clock value observed for a license id, which lets the checker
- * notice a backwards clock jump even though the license itself is offline.
+ * The clock record is machine-bound via nl_platform_protect (TPM seal when
+ * NODELOCK_TPM is enabled, otherwise DPAPI on Windows or a 0600 file on
+ * Linux).  It only ever stores the highest wall-clock value observed for a
+ * license id, which lets the checker notice a backwards clock jump even
+ * though the license itself is offline.
  *
  * SPDX-License-Identifier: MIT
  */

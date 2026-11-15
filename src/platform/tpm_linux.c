@@ -6,8 +6,10 @@
  * same TPM can unseal a record created by an earlier process without any
  * persistent handles or NVRAM bookkeeping.
  *
- * Without tpm2-tss everything reports "no TPM" and the caller falls back to a
- * 0600 file (still usable, just not hardware bound).
+ * NODELOCK_TPM=ON requires tpm2-tss at configure time and a TPM at runtime:
+ * the platform layer returns NL_E_TPM instead of falling back.  With
+ * NODELOCK_TPM=OFF these stubs report "no TPM" and the caller uses a 0600
+ * file (still usable, just not hardware bound).
  *
  * SPDX-License-Identifier: MIT
  */

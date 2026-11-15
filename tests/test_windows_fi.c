@@ -29,6 +29,14 @@
 /* Helpers                                                            */
 /* ------------------------------------------------------------------ */
 
+/* Reset the fault rules but keep the TPM probe real.  TPM-required FI
+ * builds default to the fake backend so ordinary tests can run; the
+ * Windows CNG tests need the real probe/NCrypt mock instead. */
+static void fi_reset_real_tpm(void) {
+    nl_fi_reset();
+    nl_fi_set_tpm_available(-1);
+}
+
 static void fi_save_env(const char *name, char *buf, size_t cap, int *have) {
     const char *value = getenv(name);
     *have = 0;
@@ -121,7 +129,7 @@ void test_windows_fi_platform(void) {
     size_t len = 0;
     char *path;
 
-    nl_fi_reset();
+    fi_reset_real_tpm();
     fi_save_env("ProgramData", saved_pd, sizeof(saved_pd), &have_pd);
     fi_save_env("LOCALAPPDATA", saved_la, sizeof(saved_la), &have_la);
     fi_make_dir_path(fresh_pd, sizeof(fresh_pd), "pd");
@@ -160,37 +168,37 @@ void test_windows_fi_platform(void) {
     /* Root mkdir fails, so the LOCALAPPDATA fallback is used. */
     nl_fi_fail(NL_FI_MKDIR, 0, 1);
     CHECK_STATUS(nl_platform_app_dir("fi-app", out, sizeof(out)), NL_OK);
-    nl_fi_reset();
+    fi_reset_real_tpm();
 
     /* The application-level mkdir fails, again falling back. */
     nl_fi_fail_at(NL_FI_MKDIR, 0, 2);
     CHECK_STATUS(nl_platform_app_dir("fi-app", out, sizeof(out)), NL_OK);
-    nl_fi_reset();
+    fi_reset_real_tpm();
 
     /* The root path snprintf reports truncation, then the fallback works. */
     nl_fi_fail(NL_FI_SNPRINTF_TRUNC, 0, 1);
     CHECK_STATUS(nl_platform_app_dir("fi-app", out, sizeof(out)), NL_OK);
-    nl_fi_reset();
+    fi_reset_real_tpm();
 
     /* The application path snprintf reports truncation. */
     nl_fi_fail_at(NL_FI_SNPRINTF_TRUNC, 0, 2);
     CHECK_STATUS(nl_platform_app_dir("fi-app", out, sizeof(out)), NL_OK);
-    nl_fi_reset();
+    fi_reset_real_tpm();
 
     /* An encoding error on either path falls back to the other base. */
     nl_fi_fail(NL_FI_SNPRINTF, 0, 1);
     CHECK_STATUS(nl_platform_app_dir("fi-app", out, sizeof(out)), NL_OK);
-    nl_fi_reset();
+    fi_reset_real_tpm();
 
     nl_fi_fail_at(NL_FI_SNPRINTF, 0, 2);
     CHECK_STATUS(nl_platform_app_dir("fi-app", out, sizeof(out)), NL_OK);
-    nl_fi_reset();
+    fi_reset_real_tpm();
 
     /* Both bases fail to build: the second failure is returned. */
     nl_fi_fail(NL_FI_SNPRINTF_TRUNC, 0, 2);
     CHECK_STATUS(nl_platform_app_dir("fi-app", out, sizeof(out)),
                  NL_E_BUFFER_TOO_SMALL);
-    nl_fi_reset();
+    fi_reset_real_tpm();
 
     /* A destination smaller than the path is rejected. */
     CHECK_STATUS(nl_platform_app_dir("fi-app", out, 2),
@@ -211,7 +219,7 @@ void test_windows_fi_platform(void) {
 
     nl_fi_fail(NL_FI_FSTAT, 0, 1);
     CHECK_STATUS(nl_platform_read_file(path, &data, &len), NL_E_IO);
-    nl_fi_reset();
+    fi_reset_real_tpm();
 
     /* A file larger than the 64 MiB cap is rejected before allocation. */
     {
@@ -234,44 +242,44 @@ void test_windows_fi_platform(void) {
 
     nl_fi_fail(NL_FI_WIN_READFILE, 0, 1);
     CHECK_STATUS(nl_platform_read_file(path, &data, &len), NL_E_IO);
-    nl_fi_reset();
+    fi_reset_real_tpm();
 
     nl_fi_fail(NL_FI_WIN_READFILE_SHORT, 0, 1);
     CHECK_STATUS(nl_platform_read_file(path, &data, &len), NL_E_IO);
-    nl_fi_reset();
+    fi_reset_real_tpm();
 
     nl_fi_fail(NL_FI_OPEN, 2, 1);
     CHECK_STATUS(nl_platform_read_file(path, &data, &len), NL_E_NOT_FOUND);
-    nl_fi_reset();
+    fi_reset_real_tpm();
 
     nl_fi_fail(NL_FI_OPEN, 5, 1);
     CHECK_STATUS(nl_platform_read_file(path, &data, &len), NL_E_IO);
-    nl_fi_reset();
+    fi_reset_real_tpm();
 
     nl_fi_fail(NL_FI_WIN_WRITEFILE, 0, 1);
     CHECK_STATUS(nl_platform_write_file(path, payload, sizeof(payload)),
                  NL_E_IO);
-    nl_fi_reset();
+    fi_reset_real_tpm();
 
     nl_fi_fail(NL_FI_WIN_WRITEFILE_SHORT, 0, 1);
     CHECK_STATUS(nl_platform_write_file(path, payload, sizeof(payload)),
                  NL_E_IO);
-    nl_fi_reset();
+    fi_reset_real_tpm();
 
     nl_fi_fail(NL_FI_WIN_FLUSH, 0, 1);
     CHECK_STATUS(nl_platform_write_file(path, payload, sizeof(payload)),
                  NL_E_IO);
-    nl_fi_reset();
+    fi_reset_real_tpm();
 
     nl_fi_fail(NL_FI_SNPRINTF_TRUNC, 0, 1);
     CHECK_STATUS(nl_platform_write_file(path, payload, sizeof(payload)),
                  NL_E_BUFFER_TOO_SMALL);
-    nl_fi_reset();
+    fi_reset_real_tpm();
 
     nl_fi_fail(NL_FI_SNPRINTF, 0, 1);
     CHECK_STATUS(nl_platform_write_file(path, payload, sizeof(payload)),
                  NL_E_BUFFER_TOO_SMALL);
-    nl_fi_reset();
+    fi_reset_real_tpm();
 
     /* The real file still exists after all the failed writes. */
     CHECK_STATUS(nl_platform_read_file(path, &data, &len), NL_OK);
@@ -319,11 +327,11 @@ void test_windows_fi_platform(void) {
         /* An encoding failure on the name and on the path both fail closed. */
         nl_fi_fail(NL_FI_SNPRINTF, 0, 1);
         CHECK_STATUS(nl_platform_anchor_write(app, "rec", 1), NL_E_IO);
-        nl_fi_reset();
+        fi_reset_real_tpm();
 
         nl_fi_fail_at(NL_FI_SNPRINTF, 0, 2);
         CHECK_STATUS(nl_platform_anchor_write(app, "rec", 1), NL_E_IO);
-        nl_fi_reset();
+        fi_reset_real_tpm();
     }
 
     /* --- machine collection ----------------------------------------- */
@@ -336,7 +344,7 @@ void test_windows_fi_platform(void) {
         size_t i;
 
         memset(&machine, 0, sizeof(machine));
-        nl_fi_reset();
+        fi_reset_real_tpm();
         nl_fi_win_reg_set("MachineGuid", "fi-guid");
         nl_fi_win_reg_set("ProcessorNameString", "  Intel   Core\t i7  ");
         nl_fi_win_reg_set("Identifier", "x86 Family");
@@ -422,7 +430,7 @@ void test_windows_fi_platform(void) {
         nl_fi_win_firmware_clear();
         nl_fi_fail(NL_FI_WIN_FIRMWARE, 0, 1);
         CHECK_STATUS(nl_platform_collect_parts(&machine, 0), NL_E_NOT_FOUND);
-        nl_fi_reset();
+        fi_reset_real_tpm();
 
         /* Virtual-machine heuristics from the disk and BIOS registry keys. */
         nl_fi_win_reg_set("MachineGuid", NULL);
@@ -457,7 +465,7 @@ void test_windows_fi_platform(void) {
         nl_fi_fail(NL_FI_SNPRINTF, 0, 1);
         CHECK_STATUS(nl_platform_collect_parts(&machine, 0), NL_OK);
         CHECK_INT(machine.part_count, 1);
-        nl_fi_reset();
+        fi_reset_real_tpm();
 
         /* Carriage returns and newlines are normalized like spaces. */
         nl_fi_win_reg_set("MachineGuid", "fi-guid");
@@ -479,7 +487,7 @@ void test_windows_fi_platform(void) {
         nl_fi_win_reg_set("MachineGuid", "");
         nl_fi_win_reg_set("ProcessorNameString", NULL);
         CHECK_STATUS(nl_platform_collect_parts(&machine, 0), NL_E_NOT_FOUND);
-        nl_fi_reset();
+        fi_reset_real_tpm();
 
         /* The Windows firmware-injection setter rejects a NULL buffer. */
         nl_fi_win_firmware_set(NULL, 1u);
@@ -497,7 +505,7 @@ void test_windows_fi_platform(void) {
         uint8_t *back = NULL;
         size_t back_len = 0;
 
-        nl_fi_reset();
+        fi_reset_real_tpm();
         nl_fi_win_ncrypt_mock(1);
         nl_fi_win_ncrypt_property_set(kind,
                                       wcslen(kind) * sizeof(wchar_t));
@@ -519,6 +527,14 @@ void test_windows_fi_platform(void) {
         nl_free(protected_data);
         protected_data = NULL;
 
+#if defined(NODELOCK_TPM)
+        /* A sealing failure fails closed instead of downgrading to DPAPI. */
+        nl_fi_win_ncrypt_encrypt_clear();
+        CHECK_STATUS(nl_platform_protect("fi-tpm", payload, sizeof(payload),
+                                         &protected_data, &protected_len),
+                     NL_E_TPM);
+        CHECK(protected_data == NULL);
+#else
         /* A sealing failure falls back to DPAPI. */
         nl_fi_win_ncrypt_encrypt_clear();
         CHECK_STATUS(nl_platform_protect("fi-tpm", payload, sizeof(payload),
@@ -534,6 +550,7 @@ void test_windows_fi_platform(void) {
         back = NULL;
         nl_free(protected_data);
         protected_data = NULL;
+#endif
 
         /* A TPM-method record that cannot be unsealed fails closed. */
         {
@@ -544,12 +561,12 @@ void test_windows_fi_platform(void) {
                                                &back_len),
                          NL_E_TPM);
         }
-        nl_fi_reset();
+        fi_reset_real_tpm();
     }
 
     fi_restore_env("ProgramData", saved_pd, have_pd);
     fi_restore_env("LOCALAPPDATA", saved_la, have_la);
-    nl_fi_reset();
+    fi_reset_real_tpm();
 }
 
 /* ------------------------------------------------------------------ */
@@ -557,6 +574,7 @@ void test_windows_fi_platform(void) {
 /* ------------------------------------------------------------------ */
 
 void test_windows_fi_tpm(void) {
+#if defined(NODELOCK_TPM)
     char kind[32];
     uint8_t payload[8] = {1, 2, 3, 4, 5, 6, 7, 8};
     uint8_t record[128];
@@ -573,7 +591,7 @@ void test_windows_fi_tpm(void) {
     const wchar_t *kind_other = L"TPM-Foo";
     size_t i;
 
-    nl_fi_reset();
+    fi_reset_real_tpm();
 
     /* --- pure seal-header helper ------------------------------------ */
     record_len = fi_seal_record(record, payload, sizeof(payload));
@@ -687,11 +705,11 @@ void test_windows_fi_tpm(void) {
     CHECK_STATUS(nl_platform_tpm_kind(kind, sizeof(kind)), NL_E_TPM);
     nl_fi_fail(NL_FI_WIN_NCRYPT_PROPERTY, 0, 1);
     CHECK_STATUS(nl_platform_tpm_kind(kind, sizeof(kind)), NL_E_TPM);
-    nl_fi_reset();
+    fi_reset_real_tpm();
     nl_fi_win_ncrypt_mock(1);
     nl_fi_fail(NL_FI_WIN_NCRYPT_OPEN, 0, 1);
     CHECK_STATUS(nl_platform_tpm_kind(kind, sizeof(kind)), NL_E_TPM);
-    nl_fi_reset();
+    fi_reset_real_tpm();
 
     /* --- availability ----------------------------------------------- */
     nl_fi_win_ncrypt_mock(1);
@@ -702,12 +720,12 @@ void test_windows_fi_tpm(void) {
 
     /* If only the platform-type query fails, the EK properties still detect
      * the TPM; a zero-sized EK answer does not. */
-    nl_fi_reset();
+    fi_reset_real_tpm();
     nl_fi_win_ncrypt_mock(1);
     nl_fi_win_ncrypt_property_set(kind20, wcslen(kind20) * sizeof(wchar_t));
     nl_fi_fail(NL_FI_WIN_NCRYPT_PROPERTY, 0, 1);
     CHECK_INT(nl_platform_tpm_available(), 1);
-    nl_fi_reset();
+    fi_reset_real_tpm();
     nl_fi_win_ncrypt_mock(1);
     nl_fi_win_ncrypt_property_set(kind20, 0u);
     CHECK_INT(nl_platform_tpm_available(), 0);
@@ -715,12 +733,12 @@ void test_windows_fi_tpm(void) {
     CHECK_INT(nl_platform_tpm_available(), 0);
     nl_fi_fail(NL_FI_WIN_NCRYPT_OPEN, 0, 1);
     CHECK_INT(nl_platform_tpm_available(), 0);
-    nl_fi_reset();
+    fi_reset_real_tpm();
     nl_fi_set_tpm_available(1);
     CHECK_INT(nl_platform_tpm_available(), 1);
     nl_fi_set_tpm_available(0);
     CHECK_INT(nl_platform_tpm_available(), 0);
-    nl_fi_reset();
+    fi_reset_real_tpm();
 
     /* --- endorsement-key hash --------------------------------------- */
     nl_fi_win_ncrypt_mock(1);
@@ -737,24 +755,24 @@ void test_windows_fi_tpm(void) {
     CHECK_STATUS(nl_platform_tpm_ek_hash(hash), NL_E_TPM);
     nl_fi_fail(NL_FI_WIN_NCRYPT_OPEN, 0, 1);
     CHECK_STATUS(nl_platform_tpm_ek_hash(hash), NL_E_TPM);
-    nl_fi_reset();
+    fi_reset_real_tpm();
     nl_fi_win_ncrypt_mock(1);
     nl_fi_fail(NL_FI_WIN_NCRYPT_PROPERTY, 0, 1);
     CHECK_STATUS(nl_platform_tpm_ek_hash(hash), NL_E_TPM);
-    nl_fi_reset();
+    fi_reset_real_tpm();
     CHECK_STATUS(nl_platform_tpm_ek_hash(NULL), NL_E_INVALID_ARGUMENT);
     nl_fi_set_tpm_available(1);
     CHECK_STATUS(nl_platform_tpm_ek_hash(hash), NL_OK);
     nl_fi_set_tpm_available(0);
     CHECK_STATUS(nl_platform_tpm_ek_hash(hash), NL_E_TPM);
-    nl_fi_reset();
+    fi_reset_real_tpm();
 
     /* --- machine fingerprint with a failing EK hash ----------------- */
     {
         nl_machine machine;
         uint8_t tiny[4] = {0, 0, 0, 0};
 
-        nl_fi_reset();
+        fi_reset_real_tpm();
         nl_fi_win_reg_set("MachineGuid", "fi-guid");
         nl_fi_win_reg_set("ProcessorNameString", NULL);
         nl_fi_win_reg_set("Identifier", NULL);
@@ -769,7 +787,7 @@ void test_windows_fi_tpm(void) {
         nl_machine_release(&machine);
 
         /* Without the failure the EK component is present. */
-        nl_fi_reset();
+        fi_reset_real_tpm();
         nl_fi_win_reg_set("MachineGuid", "fi-guid");
         nl_fi_win_reg_set("ProcessorNameString", NULL);
         nl_fi_win_reg_set("Identifier", NULL);
@@ -781,7 +799,7 @@ void test_windows_fi_tpm(void) {
         CHECK_INT(machine.part_count, 2);
         CHECK(strcmp(machine.parts[1].name, "tpm_ek") == 0);
         nl_machine_release(&machine);
-        nl_fi_reset();
+        fi_reset_real_tpm();
     }
 
     /* --- sealing ---------------------------------------------------- */
@@ -801,7 +819,7 @@ void test_windows_fi_tpm(void) {
     CHECK_STATUS(nl_platform_tpm_seal("fi-app", payload, sizeof(payload),
                                       &out, &out_len),
                  NL_E_TPM);
-    nl_fi_reset();
+    fi_reset_real_tpm();
     nl_fi_win_ncrypt_mock(1);
     nl_fi_win_ncrypt_encrypt_set(record, record_len);
 
@@ -809,7 +827,7 @@ void test_windows_fi_tpm(void) {
     CHECK_STATUS(nl_platform_tpm_seal("fi-app", payload, sizeof(payload),
                                       &out, &out_len),
                  NL_E_TPM);
-    nl_fi_reset();
+    fi_reset_real_tpm();
     nl_fi_win_ncrypt_mock(1);
 
     /* Mock without an encryption blob reports the provider failure. */
@@ -820,13 +838,13 @@ void test_windows_fi_tpm(void) {
     CHECK_STATUS(nl_platform_tpm_seal("fi-app", payload, sizeof(payload),
                                       &out, &out_len),
                  NL_E_TPM);
-    nl_fi_reset();
+    fi_reset_real_tpm();
     nl_fi_win_ncrypt_mock(1);
     nl_fi_fail(NL_FI_WIN_NCRYPT_OPEN, 0, 1);
     CHECK_STATUS(nl_platform_tpm_seal("fi-app", payload, sizeof(payload),
                                       &out, &out_len),
                  NL_E_TPM);
-    nl_fi_reset();
+    fi_reset_real_tpm();
     nl_fi_win_ncrypt_mock(1);
 
     CHECK_STATUS(nl_platform_tpm_seal(NULL, NULL, 1, &out, &out_len),
@@ -848,7 +866,7 @@ void test_windows_fi_tpm(void) {
     CHECK_STATUS(nl_platform_tpm_seal("fi-app", payload, sizeof(payload),
                                       &out, &out_len),
                  NL_E_TPM);
-    nl_fi_reset();
+    fi_reset_real_tpm();
 
     /* --- unsealing -------------------------------------------------- */
     nl_fi_win_ncrypt_mock(1);
@@ -878,14 +896,14 @@ void test_windows_fi_tpm(void) {
     CHECK_STATUS(nl_platform_tpm_unseal("fi-app", record, record_len, &out,
                                         &out_len),
                  NL_E_TPM);
-    nl_fi_reset();
+    fi_reset_real_tpm();
     nl_fi_win_ncrypt_mock(1);
 
     nl_fi_fail(NL_FI_WIN_NCRYPT_DECRYPT, 0, 1);
     CHECK_STATUS(nl_platform_tpm_unseal("fi-app", record, record_len, &out,
                                         &out_len),
                  NL_E_TPM);
-    nl_fi_reset();
+    fi_reset_real_tpm();
     nl_fi_win_ncrypt_mock(1);
 
     /* Mock without a decryption blob, and the key/open failures. */
@@ -896,13 +914,13 @@ void test_windows_fi_tpm(void) {
     CHECK_STATUS(nl_platform_tpm_unseal("fi-app", record, record_len, &out,
                                         &out_len),
                  NL_E_TPM);
-    nl_fi_reset();
+    fi_reset_real_tpm();
     nl_fi_win_ncrypt_mock(1);
     nl_fi_fail(NL_FI_WIN_NCRYPT_OPEN, 0, 1);
     CHECK_STATUS(nl_platform_tpm_unseal("fi-app", record, record_len, &out,
                                         &out_len),
                  NL_E_TPM);
-    nl_fi_reset();
+    fi_reset_real_tpm();
     nl_fi_win_ncrypt_mock(1);
 
     CHECK_STATUS(nl_platform_tpm_unseal(NULL, NULL, 1, &out, &out_len),
@@ -937,7 +955,8 @@ void test_windows_fi_tpm(void) {
     CHECK_STATUS(nl_platform_tpm_unseal("fi-app", record, record_len, &out,
                                         &out_len),
                  NL_E_TPM);
-    nl_fi_reset();
+    fi_reset_real_tpm();
+#endif /* NODELOCK_TPM */
 }
 
 #else

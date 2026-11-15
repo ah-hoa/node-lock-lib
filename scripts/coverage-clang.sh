@@ -26,8 +26,8 @@ LLVM_COV="${LLVM_COV:-llvm-cov}"
 LLVM_PROFDATA="${LLVM_PROFDATA:-llvm-profdata}"
 JOBS="${JOBS:-$(nproc 2>/dev/null || echo 2)}"
 IGNORE='(tests/|third_party/)'
-# The real TPM backend is included when tpm2-tss is available.  Point the
-# build at a software TPM (swtpm) with NODELOCK_TPM_TCTI, e.g.
+# NODELOCK_TPM defaults to ON, so the coverage build requires tpm2-tss and a
+# running TPM.  Point it at a software TPM (swtpm) with NODELOCK_TPM_TCTI, e.g.
 #   NODELOCK_TPM_TCTI='swtpm:host=127.0.0.1,port=2321' ./scripts/coverage-clang.sh
 NODELOCK_TPM="${NODELOCK_TPM:-ON}"
 NODELOCK_TPM_TCTI="${NODELOCK_TPM_TCTI:-}"

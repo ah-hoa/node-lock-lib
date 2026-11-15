@@ -147,6 +147,7 @@ void test_store_crl_pin(void);
 void test_platform_machine(void);
 void test_platform_files(void);
 void test_platform_protect(void);
+void test_platform_tpm_required(void);
 void test_platform_anchor(void);
 void test_windows_fi_platform(void);
 void test_windows_fi_tpm(void);

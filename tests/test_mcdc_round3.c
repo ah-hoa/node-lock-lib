@@ -155,19 +155,28 @@ static void r3_anchor_path(const char *app, char *out, size_t cap) {
     snprintf(out, cap, "%s/nodelock/%s/anchor", base, app);
 }
 
-/* Build a protected (NLP1, method 0) store record: NLP1 + u32 len +
- * [0x00 + raw record bytes].  Method 0 is accepted by
- * nl_platform_unprotect() on every platform. */
+/* Build an NLP1 store record around the platform-protected form of the
+ * raw record.  This follows the configured TPM policy instead of assuming
+ * the plaintext method, so it works with and without a required TPM. */
 static size_t r3_protected_record(uint8_t *out, size_t cap,
                                   const uint8_t *record, size_t record_len) {
-    size_t need = 8u + 1u + record_len;
+    uint8_t *protected_data = NULL;
+    size_t protected_len = 0;
+    size_t need;
+
+    if (nl_platform_protect("nl-r3-store", record, record_len,
+                            &protected_data, &protected_len) != NL_OK) {
+        return 0;
+    }
+    need = 8u + protected_len;
     if (need > cap) {
+        nl_free(protected_data);
         return 0;
     }
     memcpy(out, "NLP1", 4u);
-    r3_write_u32le(out + 4u, (uint32_t)(1u + record_len));
-    out[8] = 0u; /* protection method 0: plaintext copy */
-    memcpy(out + 9u, record, record_len);
+    r3_write_u32le(out + 4u, (uint32_t)protected_len);
+    memcpy(out + 8u, protected_data, protected_len);
+    nl_free(protected_data);
     return need;
 }
 
@@ -1140,7 +1149,7 @@ void test_mcdc_r3_store_records(void) {
     char clock_path[1200];
     char crl_path[1200];
     char anchor[1200];
-    uint8_t file[64];
+    uint8_t file[1024];
     size_t file_len;
     int64_t pin = 0;
     int found = 0;

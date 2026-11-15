@@ -43,6 +43,12 @@ nl_status nl_machine_collect(nl_machine *out, uint32_t flags) {
     if (nl_crypto_init() != 0) {
         return NL_E_CRYPTO;
     }
+    if ((flags & NL_MACHINE_FLAG_SKIP_TPM) == 0u) {
+        st = nl_platform_tpm_require();
+        if (st != NL_OK) {
+            return st;
+        }
+    }
     st = nl_platform_collect_parts(out, flags);
     if (st != NL_OK) {
         return st;

@@ -8,7 +8,7 @@ project(nodelock
 option(NODELOCK_BUILD_TOOLS "Build the vendor and client command line tools" ON)
 option(NODELOCK_BUILD_TESTS "Build the test suite" ON)
 option(NODELOCK_BUILD_SHARED "Also build a shared nodelock library" OFF)
-option(NODELOCK_TPM "Enable TPM support where available" ON)
+option(NODELOCK_TPM "Require a TPM at runtime (build fails on Linux without tpm2-tss)" ON)
 option(NODELOCK_COVERAGE "Instrument for coverage (clang MC/DC or gcc gcov)" OFF)
 option(NODELOCK_FAULT_INJECTION "Enable test-only fault injection hooks" OFF)
 option(NODELOCK_BUILD_DOCS "Generate HTML documentation with Doxygen" OFF)
@@ -127,9 +127,10 @@ target_include_directories(nodelock
 target_link_libraries(nodelock PRIVATE ${NL_CRYPTO_LIBS})
 
 if(WIN32)
-    target_sources(nodelock PRIVATE
-        src/platform/platform_windows.c
-        src/platform/tpm_windows.c)
+    target_sources(nodelock PRIVATE src/platform/platform_windows.c)
+    if(NODELOCK_TPM)
+        target_sources(nodelock PRIVATE src/platform/tpm_windows.c)
+    endif()
     target_link_libraries(nodelock PRIVATE
         bcrypt crypt32 iphlpapi ncrypt advapi32)
 elseif(UNIX AND NOT APPLE)
@@ -152,13 +153,22 @@ elseif(UNIX AND NOT APPLE)
                 target_compile_definitions(nodelock PRIVATE
                     "NL_TPM2_TCTI=\"${NODELOCK_TPM_TCTI}\"")
             endif()
-            message(STATUS "NodeLock TPM: tpm2-tss enabled")
+            message(STATUS "NodeLock TPM: tpm2-tss enabled (TPM required at runtime)")
         else()
-            message(STATUS "NodeLock TPM: tpm2-tss not found, Linux TPM disabled")
+            message(FATAL_ERROR
+                "NODELOCK_TPM=ON requires tpm2-tss (tss2-esys, tss2-tctildr, "
+                "tss2-mu). Install the development package or configure with "
+                "-DNODELOCK_TPM=OFF.")
         endif()
     endif()
 else()
     message(FATAL_ERROR "NodeLock supports Windows and Linux")
+endif()
+
+if(NODELOCK_TPM)
+    # PUBLIC so the test suite can guard TPM-specific expectations with the
+    # same macro.  It is not part of the installed interface.
+    target_compile_definitions(nodelock PUBLIC NODELOCK_TPM=1)
 endif()
 
 if(NODELOCK_FAULT_INJECTION)

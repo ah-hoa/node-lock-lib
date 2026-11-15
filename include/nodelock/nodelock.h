@@ -83,7 +83,7 @@ typedef enum nl_status {
     NL_E_NO_MEMORY = 16,          /**< Allocation failed. */
     NL_E_FEATURE_DISABLED = 17,   /**< Reserved for application-level denial. */
     NL_E_VERSION_NOT_ALLOWED = 18,/**< Reserved for application-level denial. */
-    NL_E_TPM = 19,                /**< A TPM operation failed. */
+    NL_E_TPM = 19,                /**< TPM operation failed or a required TPM is unavailable. */
     NL_E_PRODUCT_MISMATCH = 20,   /**< License product id differs from @c expected_product_id. */
     NL_E_KEY_MISMATCH = 21,       /**< Signing key differs from the pinned key hash. */
     NL_E_CRL_ROLLBACK = 22        /**< CRL is older than a previously seen CRL. */
@@ -210,7 +210,9 @@ typedef struct nl_verify_options {
  *
  * Call once during single-threaded startup, or let other functions initialize
  * lazily. The function is idempotent.
- * @return NL_OK on success, or another nl_status value. */
+ * @return NL_OK on success, NL_E_TPM when the build requires a TPM
+ *         (@c NODELOCK_TPM) and none is available, or another nl_status
+ *         value. */
 nl_status nl_init(void);
 
 /** @brief Return a human-readable description of a status code. */
@@ -280,6 +282,8 @@ nl_status nl_public_key_load_pinned(nl_key *key, const char *path,
  *
  * @param out Receives the components. Release with nl_machine_release().
  * @param flags Zero, or NL_MACHINE_FLAG_SKIP_TPM / NL_MACHINE_FLAG_SKIP_WEAK.
+ *        Unless NL_MACHINE_FLAG_SKIP_TPM is set, a @c NODELOCK_TPM build
+ *        returns NL_E_TPM when no TPM is available.
  * @return NL_OK or another nl_status value.
  * @note The raw values can contain sensitive hardware identifiers. */
 nl_status nl_machine_collect(nl_machine *out, uint32_t flags);

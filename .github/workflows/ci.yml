@@ -40,6 +40,7 @@ jobs:
             -DCMAKE_C_COMPILER=${{ matrix.cc }} \
             -DCMAKE_CXX_COMPILER=${{ matrix.cxx }} \
             -DNODELOCK_CRYPTO=${{ matrix.backend }} \
+            -DNODELOCK_TPM=OFF \
             -DNODELOCK_FAULT_INJECTION=ON
 
       - name: Build
@@ -129,6 +130,7 @@ jobs:
         run: |
           cmake -S . -B build -G "Visual Studio 17 2022" -A x64 `
             -DNODELOCK_CRYPTO=monocypher `
+            -DNODELOCK_TPM=OFF `
             -DNODELOCK_FAULT_INJECTION=${{ matrix.fi }}
 
       - name: Build

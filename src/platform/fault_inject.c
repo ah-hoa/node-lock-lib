@@ -63,7 +63,14 @@ static struct {
     nl_fi_win_blob ncrypt_decrypt;
     int ncrypt_mock;
 #endif
-} g_fi = {-1};
+} g_fi =
+#if defined(NODELOCK_TPM) && defined(_WIN32)
+    /* Windows CI has no TPM; TPM-required test builds default to the fake
+     * backend so the suite can run.  Tests that exercise absence set 0. */
+    {1, -1};
+#else
+    {-1, -1};
+#endif
 
 static int fi_copy(char *dst, size_t cap, const char *src) {
     size_t len;
@@ -289,7 +296,11 @@ void nl_fi_reset(void) {
     g_fi.path_filter[0] = '\0';
     g_fi.time_set = 0;
     g_fi.time_value = 0;
+#if defined(NODELOCK_TPM) && defined(_WIN32)
+    g_fi.tpm_available = 1;
+#else
     g_fi.tpm_available = -1;
+#endif
     nl_fi_clear_files();
 #if defined(_WIN32)
     nl_fi_win_reg_clear();

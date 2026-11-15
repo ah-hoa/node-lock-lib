@@ -3,11 +3,14 @@
  *
  * The platform crypto provider exposes the TPM without requiring a separate
  * TSS stack.  We use it for two things:
- *   - the endorsement key public blob (used as an optional strong part), and
+ *   - the endorsement key public blob (a strong fingerprint part unless
+ *     explicitly skipped), and
  *   - sealing the local clock record to a persisted RSA key.
  *
- * Every function degrades gracefully when no TPM is present so the rest of the
- * library can fall back to DPAPI.
+ * With NODELOCK_TPM=ON (the default) a TPM is required: the platform layer
+ * returns NL_E_TPM when none is present instead of falling back to DPAPI.
+ * NODELOCK_TPM=OFF excludes this file entirely; platform_windows.c provides
+ * stubs that report no TPM.
  *
  * SPDX-License-Identifier: MIT
  */

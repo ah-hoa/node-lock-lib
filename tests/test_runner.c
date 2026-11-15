@@ -113,6 +113,7 @@ static const test_case tests[] = {
     {"platform_machine", test_platform_machine},
     {"platform_files", test_platform_files},
     {"platform_protect", test_platform_protect},
+    {"platform_tpm_required", test_platform_tpm_required},
     {"platform_anchor", test_platform_anchor},
     {"windows_fi_platform", test_windows_fi_platform},
     {"windows_fi_tpm", test_windows_fi_tpm},

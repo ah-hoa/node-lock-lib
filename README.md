@@ -28,7 +28,9 @@ both a C API and a header-only C++17 RAII wrapper.
 - **VM-direction aware** — a licence issued on physical hardware fails inside
   a VM (and vice versa) unless the vendor opts in.
 - **TPM aware** — TPM endorsement keys can join the fingerprint and TPM
-  sealing can protect the clock record where hardware is available.
+  sealing protects the clock record. When built with `NODELOCK_TPM=ON` (the
+  default) a TPM is required at runtime; `-DNODELOCK_TPM=OFF` removes the
+  dependency.
 
 ## Contents
 
@@ -56,7 +58,13 @@ both a C API and a header-only C++17 RAII wrapper.
 | Language | C11 for the library, C++17 for the wrapper |
 | Build system | CMake 3.16+ |
 | Crypto | Bundled Monocypher 4.0.2 (default) or libsodium |
-| TPM (optional, Linux) | `tpm2-tss` (`tss2-esys`, `tss2-tctildr`, `tss2-mu`) |
+| TPM (default build, Linux) | `tpm2-tss` (`tss2-esys`, `tss2-tctildr`, `tss2-mu`) and a TPM at runtime |
+
+`NODELOCK_TPM` defaults to `ON`, so a default build requires a working TPM when
+the application runs. Configure with `-DNODELOCK_TPM=OFF` to build without TPM
+support (no tpm2-tss dependency, DPAPI/plaintext clock records, no `tpm_ek`
+fingerprint part). On Linux a `NODELOCK_TPM=ON` configure step fails if
+`tpm2-tss` is missing.
 
 Only Windows and Linux are supported; the build stops with an error on other
 platforms.
@@ -77,6 +85,9 @@ cmake --build build-msvc --config Release
 ctest --test-dir build-msvc -C Release --output-on-failure
 ```
 
+The default build requires a TPM at runtime (`NODELOCK_TPM=ON`). Add
+`-DNODELOCK_TPM=OFF` to build for machines without one.
+
 ### CMake options
 
 | Option | Default | Meaning |
@@ -84,7 +95,7 @@ ctest --test-dir build-msvc -C Release --output-on-failure
 | `NODELOCK_BUILD_TOOLS` | `ON` | Build `nodelock-nodekey`, `nodelock-issue`, `nodelock-inspect`. |
 | `NODELOCK_BUILD_TESTS` | `ON` | Build the unit suite and the CLI end-to-end test. |
 | `NODELOCK_BUILD_SHARED` | `OFF` | Reserved for a shared `nodelock` build. |
-| `NODELOCK_TPM` | `ON` | Probe for TPM support (tpm2-tss on Linux). |
+| `NODELOCK_TPM` | `ON` | Require a TPM at runtime. `ON` compiles the TPM backend (Linux needs tpm2-tss at configure time); `OFF` builds without TPM support. |
 | `NODELOCK_TPM_TCTI` | *(empty)* | Linux tpm2-tss TCTI name, compiled in. Empty uses `device:/dev/tpmrm0`; CI uses `swtpm:host=127.0.0.1,port=2321`. There is no runtime override. |
 | `NODELOCK_COVERAGE` | `OFF` | Instrument for coverage (Clang MC/DC or GCC gcov). |
 | `NODELOCK_FAULT_INJECTION` | `OFF` | Enable test-only fault injection and the virtual file system. |
@@ -165,7 +176,7 @@ salt.
 | `--product <id>` | Product id embedded in the request. |
 | `--out <path>` | Write the request to a file instead of stdout. |
 | `--salt <hex>` | Fixed 16-byte salt (32 hex chars); useful for reproducible tests. |
-| `--no-tpm` | Do not include the TPM endorsement key. |
+| `--no-tpm` | Do not include the TPM endorsement key (does not waive the runtime TPM requirement). |
 | `--skip-weak` | Omit weak components (e.g. `cpu_id`). |
 
 `-v` lists every collected component with its salted hash, the chosen policy,
@@ -347,7 +358,7 @@ break the license.
 | Linux | `machine_id` | strong | `/etc/machine-id` |
 | Linux | `system_uuid` | strong | `/sys/class/dmi/id/product_uuid` |
 | Linux | `cpu_id` | weak | `/proc/cpuinfo` |
-| Both | `tpm_ek` | strong | TPM endorsement key hash (when available) |
+| Both | `tpm_ek` | strong | TPM endorsement key hash (`NODELOCK_TPM=ON`) |
 
 Policies:
 
@@ -384,9 +395,11 @@ allowed and `0` for not allowed; they do not return status codes.
 To make expiry meaningful offline, NodeLock stores the highest wall-clock value
 it has seen for a license id in a machine-bound record:
 
-- **Windows** — DPAPI machine scope, or TPM sealing when a TPM is present.
-- **Linux** — TPM sealing when tpm2-tss and a TPM are available; otherwise a
-  plain copy with `0600` permissions.
+- **`NODELOCK_TPM=ON` (default)** — the record must be TPM-sealed. If no TPM
+  is available, or sealing/unsealing fails, the operation returns `NL_E_TPM`
+  instead of falling back. Legacy plaintext/DPAPI records are rejected.
+- **`NODELOCK_TPM=OFF`** — Windows uses DPAPI machine scope; Linux uses a plain
+  copy with `0600` permissions.
 
 Besides the clock record, two monotonic anchors persist **outside** the store
 so that deleting or rolling back the store directory cannot reset expiry
@@ -425,13 +438,24 @@ cannot name a directory simply disables the store (`info.store_available == 0`).
 
 ## TPM behaviour
 
-TPM support is opportunistic. When no TPM is available the library continues
-with the software fallback; it never requires a TPM to verify a license.
+TPM support is **mandatory when compiled in**. `NODELOCK_TPM` defaults to `ON`,
+and such a build requires a working TPM at runtime:
 
-- **Fingerprint** — when enabled, the endorsement key hash is added as a strong
-  `tpm_ek` component. `--no-tpm` / `NL_MACHINE_FLAG_SKIP_TPM` omits it.
-- **Clock sealing** — the clock record is sealed to the TPM when possible.
-  Unsealing is machine-bound and fails closed if the blob is moved.
+- `nl_init()` returns `NL_E_TPM` when no TPM is available.
+- `nl_check()`, fingerprint collection (unless `NL_MACHINE_FLAG_SKIP_TPM` /
+  `--no-tpm`), and clock protect/unprotect also fail with `NL_E_TPM` rather
+  than silently downgrading, so a lazy caller cannot bypass the requirement.
+- TPM seal/unseal failures fail closed; legacy records written with a
+  non-TPM method are rejected.
+
+Build with `-DNODELOCK_TPM=OFF` for machines without a TPM. That build has no
+TPM backend: `nl_init()` succeeds, the fingerprint omits `tpm_ek`, and clock
+records use the software protection described above.
+
+- **Fingerprint** — the endorsement key hash is added as a strong `tpm_ek`
+  component. `--no-tpm` / `NL_MACHINE_FLAG_SKIP_TPM` deliberately omits it.
+- **Clock sealing** — the clock record is sealed to the TPM. Unsealing is
+  machine-bound and fails closed if the blob is moved.
 
 Platform details:
 
@@ -439,13 +463,12 @@ Platform details:
   with a persisted RSA seal key and RSAES-PKCS1-v1_5; sealed blobs carry a
   magic/hash header so corruption fails closed.
 - **Linux** uses tpm2-tss ESYS and a deterministic owner-hierarchy primary key.
-  It is compiled only when `NODELOCK_TPM=ON` and `tpm2-tss` is found
-  (`NODELOCK_HAVE_TSS2`); otherwise the TPM stubs report “unavailable”. The
-  TCTI is chosen at configure time with `NODELOCK_TPM_TCTI` (default
-  `device:/dev/tpmrm0`) and baked into the binary, so production has no
-  environment-variable backdoor; a simulator build can select
-  `swtpm:host=127.0.0.1,port=2321` instead. Sealed payloads are limited to the
-  TPM2 sensitive-data maximum (256 bytes).
+  It is compiled only when `NODELOCK_TPM=ON`; a missing `tpm2-tss` is a
+  configure-time error. The TCTI is chosen at configure time with
+  `NODELOCK_TPM_TCTI` (default `device:/dev/tpmrm0`) and baked into the binary,
+  so production has no environment-variable backdoor; a simulator build can
+  select `swtpm:host=127.0.0.1,port=2321` instead. Sealed payloads are limited
+  to the TPM2 sensitive-data maximum (256 bytes).
 
 ## Wire formats
 
@@ -511,6 +534,10 @@ three CLI tools end to end through `tests/cli_e2e.cmake`.
 ctest --test-dir build --output-on-failure
 ```
 
+The default `NODELOCK_TPM=ON` build needs a TPM to run the suite; on a machine
+without one, configure with `-DNODELOCK_TPM=OFF` or run against `swtpm` as the
+coverage jobs do.
+
 The runner also accepts a substring filter:
 
 ```sh
@@ -530,13 +557,15 @@ wall clock, replace TPM operations with a deterministic fake backend, and back
 selected paths with in-memory files. The tests live in `tests/test_fault.c`:
 
 ```sh
-cmake -S . -B build-fi -DNODELOCK_FAULT_INJECTION=ON
+cmake -S . -B build-fi -DNODELOCK_FAULT_INJECTION=ON -DNODELOCK_TPM=OFF
 cmake --build build-fi --config Release
 ./build-fi/nodelock-tests fault
 ```
 
 Without the option the fault tests compile to no-ops, so the same test binary
-still builds and passes in a normal configuration.
+still builds and passes in a normal configuration. The FI build in this example
+disables the TPM requirement so it runs on hosts without one; with
+`NODELOCK_TPM=ON` the fake TPM is used where the tests need it.
 
 ### MC/DC coverage
 
@@ -557,7 +586,9 @@ MCDC_MIN=90 \
 
 When `tpm2-tss` is installed the coverage build includes the real
 `src/platform/tpm_linux.c`; point `NODELOCK_TPM_TCTI` at a running software TPM
-(`swtpm`) so the hardware path is exercised as well as the fake backend.
+(`swtpm`) so the hardware path is exercised as well as the fake backend. The
+Windows helper enables `NODELOCK_TPM=ON` and defaults the fault-injection fake
+TPM to available, since the hosted runners have no TPM.
 
 `MCDC_MIN` is optional. When set, `scripts/check-mcdc.sh` fails the run if the
 total MC/DC percentage drops below the threshold. On Windows the equivalent
@@ -571,7 +602,8 @@ remaining gap are documented in [`tests/MCDC.md`](tests/MCDC.md).
 `.github/workflows/ci.yml` runs:
 
 - **Linux GCC / Monocypher** and **Linux Clang / libsodium** — build, test,
-  and verify `cmake --install` output.
+  and verify `cmake --install` output. These runners have no TPM, so both
+  configure with `-DNODELOCK_TPM=OFF`.
 - **Linux TPM / swtpm (FI ON and FI OFF)** — installs `libtss2-dev`, `swtpm`,
   and the swtpm TCTI, starts a simulator, configures with
   `NODELOCK_TPM=ON` and
@@ -580,19 +612,19 @@ remaining gap are documented in [`tests/MCDC.md`](tests/MCDC.md).
   assertions therefore exercise the real tpm2-tss backend in both builds.
 - **Windows MSVC (FI ON and FI OFF)** — builds with the Visual Studio
   generator and runs the tests twice, once with fault injection and once
-  without. Both jobs run `tpm_real` explicitly; the test clears any
-  fault-injection override and talks to the real platform crypto provider,
-  skipping the positive assertions when the runner has no TPM.
+  without. The hosted runners have no TPM, so these jobs configure with
+  `-DNODELOCK_TPM=OFF`; the TPM path is covered by the Windows coverage job
+  below and by `tpm_real`, which skips positive assertions when the runner has
+  no TPM.
 - **Clang MC/DC coverage** — installs `libtss2-dev` and `swtpm`, starts a
   simulator, then runs `scripts/coverage-clang.sh` with `MCDC_MIN=90` and
   `NODELOCK_TPM_TCTI=swtpm:host=127.0.0.1,port=2321`, so the real Linux TPM
   backend is part of the measured total. Uploads the summary and per-decision
   reports.
 - **Windows Clang MC/DC (>= 90%)** — runs `scripts/coverage-clang.ps1
-  -MinMcdc 90` and uploads the Windows summary. The Windows-only platform
-  sources are driven deterministically through the fault-injection seams, so
-  the job gates at the same 90% bar as Linux even though the runners have no
-  TPM.
+  -MinMcdc 90` with `NODELOCK_TPM=ON`; the fault-injection layer defaults the
+  fake TPM to available so the mandatory-TPM paths are driven deterministically
+  on a runner without a TPM. The job gates at the same 90% bar as Linux.
 
 The Linux jobs and the Windows FI-on job enable `NODELOCK_FAULT_INJECTION=ON`
 so the error paths are covered in CI as well; the Windows FI-off job exercises

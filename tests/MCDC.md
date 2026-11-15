@@ -14,7 +14,8 @@ inside a boolean decision. Only `src/` is measured; `tests/` and
 - `llvm-profdata` and `llvm-cov` from the same LLVM release
 - Ninja and a CTest-capable CMake 3.16+
 - A Linux host (the coverage build selects the Monocypher backend)
-- Optional: `libtss2-dev` and `swtpm` to measure the real Linux TPM backend
+- `libtss2-dev` and `swtpm` (the default `NODELOCK_TPM=ON` coverage build
+  requires tpm2-tss at configure time and a TPM at runtime)
 
 On Windows the same instrumentation runs through the GNU-style `clang.exe`
 driver and lld; see [Windows coverage](#windows-coverage).
@@ -40,10 +41,10 @@ MCDC_MIN=90 \
 `MCDC_MIN` is optional; when set, `scripts/check-mcdc.sh` fails the run if the
 total MC/DC percentage drops below the threshold.
 
-`NODELOCK_TPM=ON` includes the real `src/platform/tpm_linux.c` whenever
-`tpm2-tss` is found. With `NODELOCK_TPM_TCTI` pointing at a running `swtpm`
-instance, the coverage run exercises the real TPM backend instead of the
-stubs. CI does this so the measured total reflects the code that ships.
+`NODELOCK_TPM=ON` includes the real `src/platform/tpm_linux.c` and fails at
+configure time if `tpm2-tss` is missing. With `NODELOCK_TPM_TCTI` pointing at a
+running `swtpm` instance, the coverage run exercises the real TPM backend. CI
+does this so the measured total reflects the code that ships.
 
 ## Manual run
 
@@ -99,22 +100,22 @@ Measured with Clang 20.1.2 on Ubuntu 24.04 (Monocypher backend), NodeLock
 | --- | ---: | ---: | ---: | ---: | ---: |
 | `src/core/base64.c` | 22 | 0 | 100.00% | 100.00% | 100.00% |
 | `src/core/crl.c` | 40 | 3 | 92.50% | 89.42% | 88.61% |
-| `src/core/fingerprint.c` | 36 | 5 | 86.11% | 93.44% | 91.78% |
+| `src/core/fingerprint.c` | 36 | 5 | 86.11% | 93.60% | 92.00% |
 | `src/core/key.c` | 24 | 1 | 95.83% | 88.78% | 90.00% |
 | `src/core/license.c` | 109 | 15 | 86.24% | 90.63% | 89.60% |
 | `src/core/node.c` | 68 | 0 | 100.00% | 92.16% | 93.38% |
 | `src/core/sign.c` | 67 | 2 | 97.01% | 87.75% | 88.59% |
-| `src/core/store.c` | 57 | 13 | 77.19% | 87.37% | 82.35% |
+| `src/core/store.c` | 57 | 13 | 77.19% | 87.88% | 82.84% |
 | `src/core/tlv.c` | 6 | 0 | 100.00% | 100.00% | 100.00% |
 | `src/core/util.c` | 79 | 4 | 94.94% | 95.54% | 95.80% |
 | `src/crypto/crypto_monocypher.c` | 5 | 0 | 100.00% | 93.48% | 86.36% |
 | `src/platform/fault_inject.c` | 40 | 0 | 100.00% | 96.43% | 92.00% |
 | `src/platform/platform_linux.c` | 108 | 7 | 93.52% | 94.37% | 92.09% |
-| `src/platform/tpm_linux.c` | 22 | 11 | 50.00% | 88.06% | 71.17% |
-| **TOTAL** | **683** | **61** | **91.07%** | **91.73%** | **90.19%** |
+| `src/platform/tpm_linux.c` | 22 | 12 | 45.45% | 88.06% | 70.27% |
+| **TOTAL** | **683** | **62** | **90.92%** | **91.79%** | **90.20%** |
 
-The MC/DC gate is 90% (`MCDC_MIN=90` in CI); the measured total is 91.07%
-with 61 missed conditions out of 683, i.e. a margin of seven conditions.
+The MC/DC gate is 90% (`MCDC_MIN=90` in CI); the measured total is 90.92%
+with 62 missed conditions out of 683, i.e. a margin of six conditions.
 
 Notes:
 
@@ -161,8 +162,8 @@ Two Windows-specific toolchain details matter:
   `malformed instrumentation profile data: symbol name is empty`.
   The GNU-style Clang driver with lld produces mergeable profiles.
 
-Measured on a Windows 11 host with a real TPM (Clang 19.1.5, Debug,
-fault injection on):
+Measured on a Windows 11 host (Clang 19.1.5, Debug, fault injection on,
+`NODELOCK_TPM=ON` with the fake TPM defaulting to available):
 
 | Scope | MC/DC conditions | Missed | MC/DC |
 | --- | ---: | ---: | ---: |
@@ -175,13 +176,13 @@ fault-injection seams (`nl_fi_set_tpm_available`, `NL_FI_TPM_EK`, the
 registry/SMBIOS overrides, and the CNG mocks), so the numbers do not depend on
 whether the host or the GitHub runner has a TPM. `scripts/coverage-clang.ps1
 -MinMcdc 90` gates the job at the same 90% bar as Linux; the CI job runs with
-that flag. `platform_windows.c` retains seven defensive conditions (DPAPI,
-registry and anchor guards) that internal callers cannot falsify; the rest of
-the Windows-only code is covered.
+that flag. `platform_windows.c` retains seven defensive conditions in the
+DPAPI, registry and anchor guards (the DPAPI path is not reachable in a
+mandatory-TPM build); the rest of the Windows-only code is covered.
 
 ## Remaining gaps
 
-The 61 missed conditions (per `scripts/gap-lines.sh` over the per-decision
+The 62 missed conditions (per `scripts/gap-lines.sh` over the per-decision
 report) fall into the groups below. None of them is reachable from the
 public API on the coverage host; they are defensive guards for inputs that
 internal callers can never produce, host-gated conditions, or TPM error legs a
@@ -199,17 +200,17 @@ API.
 | `src/core/license.c:81` | `nl_text_split` argument guard (3 legs) |
 | `src/core/license.c:669` | `nl_check` `opts == NULL` leg (`nl_license_check_text` always validates `opts` first) |
 | `src/core/sign.c:341` | `nl_validate_terms` argument guard (callers validate both arguments) |
-| `src/core/store.c:33` | `nl_join_path` argument guard (3 legs) |
-| `src/core/store.c:42` | `nl_join_path` trailing-separator check (callers always pass a clean directory) |
-| `src/core/store.c:133` | `nl_clock_encode` argument guard (3 legs) |
-| `src/core/store.c:158` | `nl_clock_decode` argument guard (`buf`/`len` legs) |
-| `src/core/store.c:172` | `nl_clock_decode` `expected_id == NULL` leg |
-| `src/core/store.c:372` | `nl_crl_pin_decode` `buf == NULL` leg (`len != 8` is covered) |
+| `src/core/store.c:34` | `nl_join_path` argument guard (3 legs) |
+| `src/core/store.c:43` | `nl_join_path` trailing-separator check (callers always pass a clean directory) |
+| `src/core/store.c:134` | `nl_clock_encode` argument guard (3 legs) |
+| `src/core/store.c:159` | `nl_clock_decode` argument guard (`buf`/`len` legs) |
+| `src/core/store.c:173` | `nl_clock_decode` `expected_id == NULL` leg |
+| `src/core/store.c:373` | `nl_crl_pin_decode` `buf == NULL` leg (`len != 8` is covered) |
 | `src/core/crl.c:155` | `nl_crl_text_split` argument guard (3 legs) |
 | `src/core/fingerprint.c:18` | `nl_machine_add_part` name/value guard (static helper; `nl_fp_match` rejects `part_count == 0` up front) |
-| `src/platform/platform_linux.c:247` | DMI path trim `len == 0` leg (`len >= sizeof(tmp)` is covered) |
-| `src/platform/platform_linux.c:616` | anchor-write `strrchr`/bounds guard (the path is built by `nl_linux_anchor_path` and always contains `/` within bounds) |
-| `src/platform/platform_linux.c:882` | `nl_linux_add_part` `value == NULL` leg (the `value[0] == '\0'` leg is covered) |
+| `src/platform/platform_linux.c:255` | DMI path trim `len == 0` leg (`len >= sizeof(tmp)` is covered) |
+| `src/platform/platform_linux.c:654` | anchor-write `strrchr`/bounds guard (the path is built by `nl_linux_anchor_path` and always contains `/` within bounds) |
+| `src/platform/platform_linux.c:920` | `nl_linux_add_part` `value == NULL` leg (the `value[0] == '\0'` leg is covered) |
 
 ### 2. Defensively unreachable legs after earlier validation
 
@@ -240,38 +241,37 @@ API.
 - `src/core/key.c:70` — a 64-character hex string always decodes to 32
   bytes, so `n == NL_PUBLIC_KEY_BYTES` cannot be false after a successful
   decode.
-- `src/core/fingerprint.c:70` — the hex-encode leg cannot fail: the caller
+- `src/core/fingerprint.c:76` — the hex-encode leg cannot fail: the caller
   sizes the output buffer for exactly `NL_HASH_BYTES * 2 + 1` characters, so
   `nl_hex_encode` always succeeds once the EK hash does. (The failing-EK leg
   is covered by `test_mcdc_r3_shared_fi`.)
-- `src/core/fingerprint.c:273` — `matched > 0` is implied by
+- `src/core/fingerprint.c:279` — `matched > 0` is implied by
   `matched == part_count`: `nl_fp_match` rejects `part_count == 0` before
   the policy switch runs.
-- `src/platform/platform_linux.c:335` — the `st_size < 0` leg after a
+- `src/platform/platform_linux.c:343` — the `st_size < 0` leg after a
   successful `fstat` cannot occur.
-- `src/platform/platform_linux.c:749` — the trim loop's `n > 0` false leg is
+- `src/platform/platform_linux.c:787` — the trim loop's `n > 0` false leg is
   unreachable: the reader returns early when the read yields zero bytes, so
   the loop only runs with `n > 0`. The `\n`, `\r`, space and tab arms are
   covered directly by `test_mcdc_r3_machine_id_nul` through the FI-only
   `nl_fi_linux_read_small` wrapper.
-- `src/platform/platform_linux.c:786` — the CPU-info parse loop's
+- `src/platform/platform_linux.c:824` — the CPU-info parse loop's
   `o != 0` leg: the `!space` hit already ends the scan, so the two legs of
   the conjunction never vary independently.
-- `src/platform/tpm_linux.c:48` — the device-node access guard is
+- `src/platform/tpm_linux.c:50` — the device-node access guard is
   constant-folded away whenever the build selects a non-device TCTI (as
   `swtpm` does), so its false leg cannot execute.
-- `src/platform/tpm_linux.c:168` — the `kind()` capability check: `swtpm`
+- `src/platform/tpm_linux.c:170` — the `kind()` capability check: `swtpm`
   returns one property, so the `count > 1` leg is never true, and the
   `property == TPM2_PT_FIRMWARE_VERSION_1` leg is never true because the
   second requested property is the vendor string.
-- `src/platform/tpm_linux.c:206` — `nl_tpm_create_primary` either fails or
+- `src/platform/tpm_linux.c:208` — `nl_tpm_create_primary` either fails or
   returns a non-NULL public area, so the two legs cannot vary independently.
-- `src/platform/tpm_linux.c:217` — marshalling a valid public area always
+- `src/platform/tpm_linux.c:219` — marshalling a valid public area always
   succeeds with a non-zero offset.
-- `src/platform/tpm_linux.c:390` — the unseal header check's failing legs
-  require a corrupted record that still passes the earlier length/magic
-  guards; `swtpm` cannot produce that combination from the sealed blobs the
-  tests create.
+- `src/platform/tpm_linux.c:392` — the `unsealed != NULL` leg cannot be false
+  when `rc == TSS2_RC_SUCCESS`: ESYS returns a non-NULL buffer on success, so
+  the two conditions never vary independently.
 
 ### 3. The `NL_SNPRINTF` fault-injection hook
 

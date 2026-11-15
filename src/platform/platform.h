@@ -27,9 +27,10 @@ nl_status nl_platform_write_file(const char *path, const uint8_t *data,
 nl_status nl_platform_delete_file(const char *path);
 
 /* Machine-bound protection for small records (clock cache).
- * On Windows this is DPAPI machine scope (or TPM when available).
- * On Linux this is TPM sealing when available, otherwise a plain copy with
- * 0600 permissions. */
+ * With NODELOCK_TPM the record must be TPM-sealed; protect/unprotect return
+ * NL_E_TPM instead of falling back when the TPM is unavailable.
+ * Without it, Windows uses DPAPI machine scope and Linux uses a plain copy
+ * with 0600 permissions. */
 nl_status nl_platform_protect(const char *app_name,
                               const uint8_t *data, size_t len,
                               uint8_t **out, size_t *out_len);
@@ -58,6 +59,9 @@ int nl_platform_cpu_hypervisor(void);
 nl_status nl_platform_collect_parts(nl_machine *machine, uint32_t flags);
 
 int nl_platform_tpm_available(void);
+/* NL_E_TPM when the build requires a TPM (NODELOCK_TPM) but none is
+ * available; NL_OK otherwise. */
+nl_status nl_platform_tpm_require(void);
 nl_status nl_platform_tpm_kind(char *out, size_t out_cap);
 nl_status nl_platform_tpm_ek_hash(uint8_t out[NL_HASH_BYTES]);
 nl_status nl_platform_tpm_seal(const char *app_name,

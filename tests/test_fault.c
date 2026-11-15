@@ -156,6 +156,7 @@ void test_fault_api(void) {
     nl_fi_clear_time();
     CHECK_INT(nl_fi_time_is_set(), 0);
 
+    nl_fi_set_tpm_available(-1);
     CHECK_INT(nl_fi_tpm_override(), -1);
     nl_fi_set_tpm_available(-3);
     CHECK_INT(nl_fi_tpm_override(), -1);
@@ -177,6 +178,7 @@ void test_fault_api(void) {
     CHECK_INT(nl_fi_file_lookup("fi-api-file", &data, &len, &status), 0);
 
     nl_fi_reset();
+    nl_fi_set_tpm_available(-1);
     CHECK_INT(nl_fi_tpm_override(), -1);
 #endif
 }
@@ -510,12 +512,21 @@ void test_fault_store(void) {
     nl_free(file);
     file = NULL;
 
-    /* Unseal failure is reported; seal failure falls back to the platform
+    /* Unseal failure is reported.  Seal failure fails closed in a
+     * mandatory-TPM build and otherwise falls back to the platform
      * protection method and keeps working.  The anchor record from the
      * write above is removed first so the failure is not papered over. */
     nl_test_anchor_clear("nl-fi-store-test");
     nl_fi_fail_once(NL_FI_TPM_UNSEAL, 0);
     CHECK_STATUS(nl_store_clock_read(store, "lic-a", &seen), NL_E_TPM);
+#if defined(NODELOCK_TPM)
+    /* Mandatory TPM builds fail closed on seal failure and absence. */
+    nl_fi_fail_once(NL_FI_TPM_SEAL, 0);
+    CHECK_STATUS(nl_store_clock_write(store, "lic-a", 456), NL_E_TPM);
+    nl_fi_set_tpm_available(0);
+    CHECK_STATUS(nl_store_clock_write(store, "lic-a", 789), NL_E_TPM);
+    CHECK_STATUS(nl_store_clock_read(store, "lic-a", &seen), NL_E_TPM);
+#else
     nl_fi_fail_once(NL_FI_TPM_SEAL, 0);
     CHECK_STATUS(nl_store_clock_write(store, "lic-a", 456), NL_OK);
     CHECK_STATUS(nl_store_clock_read(store, "lic-a", &seen), NL_OK);
@@ -524,6 +535,9 @@ void test_fault_store(void) {
     CHECK_STATUS(nl_store_clock_write(store, "lic-a", 789), NL_OK);
     CHECK_STATUS(nl_store_clock_read(store, "lic-a", &seen), NL_OK);
     CHECK_INT(seen, 789);
+#endif
+    /* The I/O-fault checks below need protection to succeed first. */
+    nl_fi_set_tpm_available(1);
 
     /* Clock file I/O faults.  The anchor is removed so a damaged primary
      * record is reported instead of silently overridden. */

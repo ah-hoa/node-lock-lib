@@ -135,9 +135,14 @@ The rest of this manual shows both common arrangements in
 | Language | C11 for the library, C++17 for the header-only wrapper |
 | Build system | CMake 3.16+ |
 | Crypto | Bundled Monocypher 4.0.2 (default) or system libsodium |
-| TPM (optional, Linux) | `tpm2-tss` (`tss2-esys`, `tss2-tctildr`, `tss2-mu`) |
-| TPM (optional, Windows) | CNG Platform Crypto Provider (built into Windows) |
+| TPM (default build, Linux) | `tpm2-tss` (`tss2-esys`, `tss2-tctildr`, `tss2-mu`) and a TPM at runtime |
+| TPM (default build, Windows) | CNG Platform Crypto Provider (built into Windows) and a TPM at runtime |
 | Documentation (optional) | Doxygen 1.9+ |
+
+`NODELOCK_TPM` defaults to `ON`, so a default build requires a working TPM when
+the application runs. Configure with `-DNODELOCK_TPM=OFF` to build without TPM
+support. On Linux a `NODELOCK_TPM=ON` configure step fails if `tpm2-tss` is
+missing.
 
 Only Windows and Linux are supported. Configuration stops with an error on
 other platforms.
@@ -166,11 +171,15 @@ ctest --test-dir build-msvc -C Release --output-on-failure
 | `NODELOCK_BUILD_TESTS` | `ON` | Build the unit suite and CLI end-to-end test. |
 | `NODELOCK_BUILD_SHARED` | `OFF` | Reserved for a shared `nodelock` build. |
 | `NODELOCK_BUILD_DOCS` | `OFF` | Generate HTML documentation with Doxygen. |
-| `NODELOCK_TPM` | `ON` | Probe for TPM support (tpm2-tss on Linux). |
+| `NODELOCK_TPM` | `ON` | Require a TPM at runtime. `ON` compiles the TPM backend (Linux needs tpm2-tss at configure time); `OFF` builds without TPM support. |
 | `NODELOCK_TPM_TCTI` | *(empty)* | Linux tpm2-tss TCTI name, compiled in. Empty uses `device:/dev/tpmrm0`; CI uses `swtpm:host=127.0.0.1,port=2321`. No runtime override exists. |
 | `NODELOCK_COVERAGE` | `OFF` | Instrument for coverage. |
 | `NODELOCK_FAULT_INJECTION` | `OFF` | Test-only fault injection and virtual file system. |
 | `NODELOCK_CRYPTO` | `auto` | `auto`, `monocypher`, or `sodium`. |
+
+`NODELOCK_TPM=ON` is the default: the resulting binary fails at runtime with
+`NL_E_TPM` when no TPM is available. Use `-DNODELOCK_TPM=OFF` for TPM-less
+machines; on Linux the `ON` configure step also requires `tpm2-tss`.
 
 ### 4.4 Crypto backends
 
@@ -659,8 +668,10 @@ nodelock-nodekey --skip-weak --no-tpm --out request.txt
 
 - The salt is not a secret. It prevents precomputed fingerprint tables and
   makes each request's hashes different.
-- The TPM component is added only when a TPM is present and `--no-tpm` is not
-  given. `--skip-weak` does not remove `tpm_ek`; it is a strong component.
+- The TPM component is added when a TPM is present and `--no-tpm` is not
+  given. In a `NODELOCK_TPM=ON` build a missing TPM is an error
+  (`TPM error (19)`) instead of silently omitting the part. `--skip-weak` does
+  not remove `tpm_ek`; it is a strong component.
 - If no usable hardware component is found, the tool fails with
   `create request: node fingerprint mismatch (6)`.
 
@@ -1852,10 +1863,10 @@ payload.
 
 ### 10.8 Clock record
 
-The clock file is an internal implementation detail. It is protected with
-DPAPI (Windows) or TPM sealing (when available), or a `0600` file on Linux
-without TPM. Do not edit it; a malformed record is ignored by `nl_check` and
-replaced on the next successful check.
+The clock file is an internal implementation detail. In a `NODELOCK_TPM=ON`
+build it is sealed to the TPM; with `NODELOCK_TPM=OFF` it uses DPAPI machine
+scope on Windows or a `0600` file on Linux. Do not edit it; a malformed record
+is ignored by `nl_check` and replaced on the next successful check.
 
 ---
 
@@ -1937,25 +1948,38 @@ Behaviour worth knowing:
 
 ### 11.4 Protection methods
 
-| Platform | Clock protection |
-| --- | --- |
-| Windows | TPM seal when available; otherwise DPAPI machine scope (`CryptProtectData`). |
-| Linux | TPM seal when tpm2-tss and a TPM are available; otherwise a plain copy with `0600` permissions. |
+| Platform | `NODELOCK_TPM=ON` (default) | `NODELOCK_TPM=OFF` |
+| --- | --- | --- |
+| Windows | TPM seal; `NL_E_TPM` when no TPM or sealing fails. | DPAPI machine scope (`CryptProtectData`). |
+| Linux | TPM seal; `NL_E_TPM` when no TPM or sealing fails. | Plain copy with `0600` permissions. |
 
-On Windows, the DPAPI blob is machine-bound. On Linux without a TPM, the record
-is only as protected as the filesystem permissions; an attacker with root can
-edit it. The clock store, its anchors, and the CRL pin raise the cost of casual
-tampering; they are not a substitute for a trusted time source.
+In a mandatory-TPM build the library fails closed: it does not downgrade to
+DPAPI or a plaintext record, and records written by a non-TPM build are
+rejected. On Windows, the DPAPI blob is machine-bound. On Linux without a TPM,
+the record is only as protected as the filesystem permissions; an attacker with
+root can edit it. The clock store, its anchors, and the CRL pin raise the cost
+of casual tampering; they are not a substitute for a trusted time source.
 
 ### 11.5 TPM behaviour
 
-TPM support is opportunistic. The library never requires a TPM to verify a
-license.
+TPM support is mandatory when compiled in. `NODELOCK_TPM` defaults to `ON`, and
+such a build requires a working TPM at runtime:
 
-- **Fingerprint:** when enabled, the endorsement key hash is added as a strong
-  `tpm_ek` component. Use `--no-tpm` or `NL_MACHINE_FLAG_SKIP_TPM` to omit it.
-- **Clock sealing:** the clock record is sealed to the TPM when possible.
-  Unsealing is machine-bound and fails closed if the blob is moved.
+- `nl_init()` returns `NL_E_TPM` when no TPM is available.
+- `nl_check()`, fingerprint collection (unless `--no-tpm` /
+  `NL_MACHINE_FLAG_SKIP_TPM`), and clock protect/unprotect also return
+  `NL_E_TPM` instead of falling back.
+- TPM seal/unseal failures fail closed.
+
+Build with `-DNODELOCK_TPM=OFF` for machines without a TPM. That build has no
+TPM backend: `nl_init()` succeeds, the fingerprint omits `tpm_ek`, and clock
+records use the software protection above.
+
+- **Fingerprint:** the endorsement key hash is added as a strong `tpm_ek`
+  component. Use `--no-tpm` or `NL_MACHINE_FLAG_SKIP_TPM` to omit it
+  deliberately.
+- **Clock sealing:** the clock record is sealed to the TPM. Unsealing is
+  machine-bound and fails closed if the blob is moved.
 
 Platform details:
 
@@ -1964,17 +1988,13 @@ Platform details:
   RSAES-PKCS1-v1_5; sealed blobs carry a magic/hash header so corruption
   fails closed.
 - **Linux** uses tpm2-tss ESYS and a deterministic owner-hierarchy primary key.
-  It is compiled only when `NODELOCK_TPM=ON` and `tpm2-tss` is found; otherwise
-  the TPM stubs report "unavailable". The TCTI is selected at configure time
-  with `NODELOCK_TPM_TCTI` and compiled into the library; the default is
+  It is compiled when `NODELOCK_TPM=ON`; a missing `tpm2-tss` is a
+  configure-time error. The TCTI is selected at configure time with
+  `NODELOCK_TPM_TCTI` and compiled into the library; the default is
   `device:/dev/tpmrm0`. This lets a CI or simulator build target a software TPM
   such as `swtpm:host=127.0.0.1,port=2321` without adding any runtime
   environment-variable override to production binaries. Sealed payloads are
   limited to the TPM2 sensitive-data maximum of 256 bytes.
-
-If a TPM operation fails, the library falls back to the software path where
-possible. A hard TPM error is reported as `NL_E_TPM` only when the operation
-cannot continue.
 
 ---
 
@@ -2209,12 +2229,16 @@ The file is missing, unreadable, or contains trailing characters. Use the file
 written by `nodelock-issue keygen`, or pass the exact `NLPUB1....` text to
 `nl_key_from_text` (or a 64-character hex key).
 
-### "TPM absent"
+### "TPM error (19)" / "TPM absent"
 
-No TPM was detected, or `--no-tpm` was used, or the Linux build did not find
-`tpm2-tss`. Licensing still works with the software fingerprint and clock
-fallback. For a build configured against a simulator, also check that the
-compiled-in `NODELOCK_TPM_TCTI` endpoint is reachable.
+A `NODELOCK_TPM=ON` build requires a TPM at runtime. `nl_init()`, `nl_check()`,
+fingerprint collection, and clock protect/unprotect return `NL_E_TPM` when the
+TPM is missing or an operation fails. Check that the machine exposes a TPM and,
+on Linux, that the compiled-in `NODELOCK_TPM_TCTI` endpoint is reachable
+(`device:/dev/tpmrm0` by default; a simulator build may use
+`swtpm:host=127.0.0.1,port=2321`). For machines without a TPM, rebuild with
+`-DNODELOCK_TPM=OFF`; that build uses the software fingerprint and clock
+protection instead.
 
 ### "I copied the license to another machine and it fails"
 

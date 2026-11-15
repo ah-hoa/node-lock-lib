@@ -164,7 +164,15 @@ static FILE *nl_os_fopen(const char *path, const char *mode) {
     return fopen(path, mode);
 }
 
-nl_status nl_platform_init(void) { return NL_OK; }
+nl_status nl_platform_tpm_require(void) {
+#if defined(NODELOCK_TPM)
+    return nl_platform_tpm_available() ? NL_OK : NL_E_TPM;
+#else
+    return NL_OK;
+#endif
+}
+
+nl_status nl_platform_init(void) { return nl_platform_tpm_require(); }
 
 
 nl_status nl_platform_random(void *buf, size_t len) {
@@ -422,17 +430,24 @@ nl_status nl_platform_delete_file(const char *path) {
 nl_status nl_platform_protect(const char *app_name, const uint8_t *data,
                               size_t len, uint8_t **out, size_t *out_len) {
     uint8_t *result;
+    nl_status st;
 
     if (app_name == NULL || data == NULL || out == NULL || out_len == NULL) {
         return NL_E_INVALID_ARGUMENT;
     }
     *out = NULL;
     *out_len = 0;
+#if defined(NODELOCK_TPM)
+    st = nl_platform_tpm_require();
+    if (st != NL_OK) {
+        return st;
+    }
+#endif
     if (nl_platform_tpm_available()) {
         uint8_t *sealed = NULL;
         size_t sealed_len = 0;
-        if (nl_platform_tpm_seal(app_name, data, len, &sealed, &sealed_len) ==
-            NL_OK) {
+        st = nl_platform_tpm_seal(app_name, data, len, &sealed, &sealed_len);
+        if (st == NL_OK) {
             result = (uint8_t *)malloc(1u + sealed_len);
             if (result == NULL) {
                 free(sealed);
@@ -445,7 +460,14 @@ nl_status nl_platform_protect(const char *app_name, const uint8_t *data,
             *out_len = 1u + sealed_len;
             return NL_OK;
         }
+#if defined(NODELOCK_TPM)
+        /* Mandatory TPM builds fail closed instead of downgrading. */
+        return st;
+#endif
     }
+#if defined(NODELOCK_TPM)
+    return NL_E_TPM;
+#else
     result = (uint8_t *)malloc(1u + len);
     if (result == NULL) {
         return NL_E_NO_MEMORY;
@@ -457,11 +479,14 @@ nl_status nl_platform_protect(const char *app_name, const uint8_t *data,
     *out = result;
     *out_len = 1u + len;
     return NL_OK;
+#endif
 }
 
 nl_status nl_platform_unprotect(const char *app_name, const uint8_t *data,
                                 size_t len, uint8_t **out, size_t *out_len) {
-    uint8_t *result;
+#if defined(NODELOCK_TPM)
+    nl_status st;
+#endif
 
     if (app_name == NULL || data == NULL || out == NULL || out_len == NULL ||
         len == 0) {
@@ -469,6 +494,12 @@ nl_status nl_platform_unprotect(const char *app_name, const uint8_t *data,
     }
     *out = NULL;
     *out_len = 0;
+#if defined(NODELOCK_TPM)
+    st = nl_platform_tpm_require();
+    if (st != NL_OK) {
+        return st;
+    }
+#endif
     if (data[0] == 1u) {
         return nl_platform_tpm_unseal(app_name, data + 1u, len - 1u, out,
                                       out_len);
@@ -476,14 +507,21 @@ nl_status nl_platform_unprotect(const char *app_name, const uint8_t *data,
     if (data[0] != 0u) {
         return NL_E_MALFORMED;
     }
-    result = (uint8_t *)malloc(len);
-    if (result == NULL) {
-        return NL_E_NO_MEMORY;
+#if defined(NODELOCK_TPM)
+    /* Mandatory TPM builds reject legacy plaintext records. */
+    return NL_E_TPM;
+#else
+    {
+        uint8_t *result = (uint8_t *)malloc(len);
+        if (result == NULL) {
+            return NL_E_NO_MEMORY;
+        }
+        memcpy(result, data + 1u, len - 1u);
+        *out = result;
+        *out_len = len - 1u;
+        return NL_OK;
     }
-    memcpy(result, data + 1u, len - 1u);
-    *out = result;
-    *out_len = len - 1u;
-    return NL_OK;
+#endif
 }
 
 /* ------------------------------------------------------------------ */
