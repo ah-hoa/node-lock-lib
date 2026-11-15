@@ -143,6 +143,16 @@ void test_tpm_real(void) {
     CHECK_STATUS(nl_platform_tpm_seal(tpm_app, tpm_msg, sizeof(tpm_msg),
                                       &sealed, NULL),
                  NL_E_INVALID_ARGUMENT);
+#if defined(__linux__) && defined(NODELOCK_HAVE_TSS2)
+    /* A payload larger than the TPM2B_SENSITIVE_DATA capacity is rejected
+     * before any device call. */
+    {
+        uint8_t tiny[1] = {0};
+        CHECK_STATUS(nl_platform_tpm_seal(tpm_app, tiny, (size_t)1u << 20,
+                                          &sealed, &sealed_len),
+                     NL_E_INVALID_ARGUMENT);
+    }
+#endif
     CHECK_STATUS(nl_platform_tpm_unseal(tpm_app, NULL, 1u, &plain,
                                         &plain_len),
                  NL_E_INVALID_ARGUMENT);

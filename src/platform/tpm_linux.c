@@ -15,6 +15,7 @@
 
 #include "platform/platform.h"
 #include "platform/fault_inject.h"
+#include "core/nodelock_internal.h"
 #include "crypto/crypto.h"
 
 #include <stdio.h>
@@ -119,7 +120,7 @@ int nl_platform_tpm_available(void) {
     TPM2_CAP capability = TPM2_CAP_TPM_PROPERTIES;
     TPMS_CAPABILITY_DATA *data = NULL;
     TSS2_RC rc;
-    int available = 0;
+    TPMI_YES_NO available = 0;
 
 #ifdef NODELOCK_FAULT_INJECTION
     if (nl_fi_tpm_override() >= 0) {
@@ -142,7 +143,7 @@ nl_status nl_platform_tpm_kind(char *out, size_t out_cap) {
     ESYS_CONTEXT *ctx = NULL;
     TSS2_TCTI_CONTEXT *tcti = NULL;
     TPMS_CAPABILITY_DATA *data = NULL;
-    uint32_t more = 0;
+    TPMI_YES_NO more = 0;
     TSS2_RC rc;
     nl_status st = NL_E_TPM;
 

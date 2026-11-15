@@ -146,6 +146,7 @@ static const test_case tests[] = {
     {"mcdc_r3_license_tags", test_mcdc_r3_license_tags},
     {"mcdc_r3_store_records", test_mcdc_r3_store_records},
     {"mcdc_r3_license_opts", test_mcdc_r3_license_opts},
+    {"mcdc_r3_shared_fi", test_mcdc_r3_shared_fi},
     {"fault_api", test_fault_api},
     {"fault_random", test_fault_random},
     {"fault_files", test_fault_files},

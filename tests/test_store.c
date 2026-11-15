@@ -435,6 +435,28 @@ void test_store_crl_pin(void) {
     CHECK_INT(found, 1);
     CHECK_INT(value, 1700000000);
 
+    /* An eight-byte record with the wrong magic is ignored; the anchor
+     * still supplies the pin. */
+    {
+        uint8_t wrong[8];
+        memcpy(wrong, "XXXXXXXX", 8u);
+        CHECK_STATUS(nl_platform_write_file(crl_file, wrong, sizeof(wrong)),
+                     NL_OK);
+    }
+    CHECK_STATUS(nl_store_crl_pin_read(store, &value, &found), NL_OK);
+    CHECK_INT(found, 1);
+    CHECK_INT(value, 1700000000);
+
+    /* A valid protected record below the anchor never lowers the pin. */
+    {
+        uint8_t low[8];
+        nl_write_i64le(low, 100);
+        write_clock_record(crl_file, app, low, sizeof(low));
+    }
+    CHECK_STATUS(nl_store_crl_pin_read(store, &value, &found), NL_OK);
+    CHECK_INT(found, 1);
+    CHECK_INT(value, 1700000000);
+
     /* Damaging the protected record cannot lower the value: a real anchor
      * record survives and keeps the freshness floor. */
     CHECK_STATUS(nl_platform_write_file(crl_file, (const uint8_t *)"junk", 4),
@@ -453,6 +475,13 @@ void test_store_crl_pin(void) {
     CHECK_STATUS(nl_store_crl_pin_read(store, &value, &found), NL_OK);
     CHECK_INT(found, 1);
     CHECK_INT(value, 1698888888);
+
+    /* A readable but non-positive anchor is rejected as unusable. */
+    CHECK_STATUS(nl_platform_anchor_write(app, "_crl", 0), NL_OK);
+    CHECK_STATUS(nl_platform_write_file(crl_file, (const uint8_t *)"junk", 4),
+                 NL_OK);
+    CHECK_STATUS(nl_store_crl_pin_read(store, &value, &found), NL_E_NOT_FOUND);
+    CHECK_INT(found, 0);
 
     /* Rewriting the pin moves both sources up. */
     CHECK_STATUS(nl_store_crl_pin_write(store, 1700000001), NL_OK);

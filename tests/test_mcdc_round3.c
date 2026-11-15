@@ -638,6 +638,17 @@ void test_mcdc_r3_snprintf(void) {
                  NL_E_BUFFER_TOO_SMALL);
     r3_setenv("XDG_DATA_HOME", base);
 
+    /* app_dir: a base that still fits the root buffer but pushes the final
+     * path past the mkdir helper's 1024-byte limit. */
+    {
+        char longbase[1024];
+        memset(longbase, 'b', 1020u);
+        longbase[1020] = '\0';
+        r3_setenv("XDG_DATA_HOME", longbase);
+        CHECK_STATUS(nl_platform_app_dir(app, out, sizeof(out)), NL_E_IO);
+        r3_setenv("XDG_DATA_HOME", base);
+    }
+
     /* app_dir: a long app name overflows the caller's buffer. */
     for (i = 0; i < sizeof(appbig) - 1u; ++i) {
         appbig[i] = 'm';
@@ -739,6 +750,14 @@ void test_mcdc_r3_snprintf(void) {
     nl_fi_reset();
 
     nl_fi_fail_at(NL_FI_SNPRINTF_TRUNC, 0, 4);
+    CHECK_STATUS(nl_platform_anchor_write(app2, "rec", 5),
+                 NL_E_BUFFER_TOO_SMALL);
+    nl_fi_reset();
+    nl_fi_clear_files();
+
+    /* A fresh app has no anchor file at all, so the append snprintf is the
+     * first one after the two anchor-path builds (occurrence 3). */
+    nl_fi_fail_at(NL_FI_SNPRINTF_TRUNC, 0, 3);
     CHECK_STATUS(nl_platform_anchor_write(app2, "rec", 5),
                  NL_E_BUFFER_TOO_SMALL);
     nl_fi_reset();
@@ -1020,6 +1039,58 @@ void test_mcdc_r3_machine_id_nul(void) {
     CHECK_INT(have_machine_id, 0);
     nl_machine_release(&machine);
     nl_fi_reset();
+
+    /* Each trailing-whitespace character is trimmed independently: carriage
+     * return, space and tab, leaving the identifier itself intact. */
+    {
+        static const char *const tails[] = {"\r", " ", "\t"};
+        size_t t;
+        for (t = 0; t < 3u; ++t) {
+            char mid[8];
+            snprintf(mid, sizeof(mid), "mid%s", tails[t]);
+            nl_fi_add_file("/etc/machine-id", (const uint8_t *)mid,
+                           strlen(mid));
+            nl_fi_add_file("/proc/cpuinfo", cpuinfo, sizeof(cpuinfo) - 1u);
+            memset(&machine, 0, sizeof(machine));
+            CHECK_STATUS(nl_machine_collect(&machine, 0), NL_OK);
+            have_machine_id = 0;
+            for (i = 0; i < machine.part_count; ++i) {
+                if (strcmp(machine.parts[i].name, "machine_id") == 0) {
+                    have_machine_id = 1;
+                    CHECK(strcmp(machine.parts[i].value, "mid") == 0);
+                }
+            }
+            CHECK_INT(have_machine_id, 1);
+            nl_machine_release(&machine);
+            nl_fi_reset();
+        }
+    }
+
+    /* The real-file reader trims the same four characters.  Production
+     * callers use fixed system paths, so drive the helper directly. */
+    {
+        static const char *const tails[] = {"\r", " ", "\t"};
+        const char *rpath = nl_test_temp_path("r3-read-small.txt");
+        char small[16];
+        size_t t;
+
+        /* Argument guard: each leg is independent. */
+        CHECK_INT(nl_fi_linux_read_small(NULL, small, sizeof(small)), 0);
+        CHECK_INT(nl_fi_linux_read_small(rpath, NULL, sizeof(small)), 0);
+        CHECK_INT(nl_fi_linux_read_small(rpath, small, 0), 0);
+
+        for (t = 0; t < 3u; ++t) {
+            char mid[8];
+            snprintf(mid, sizeof(mid), "mid%s", tails[t]);
+            CHECK_STATUS(nl_platform_write_file(rpath, (const uint8_t *)mid,
+                                                strlen(mid)),
+                         NL_OK);
+            memset(small, 0, sizeof(small));
+            CHECK_INT(nl_fi_linux_read_small(rpath, small, sizeof(small)), 1);
+            CHECK(strcmp(small, "mid") == 0);
+        }
+        nl_test_remove(rpath);
+    }
 #else
     (void)0;
 #endif
@@ -1476,6 +1547,109 @@ void test_mcdc_r3_license_opts(void) {
     license = NULL;
     nl_keypair_free(&keypair);
     nl_machine_release(&machine);
+    nl_fi_reset();
+#else
+    (void)0;
+#endif
+}
+
+/* ------------------------------------------------------------------ */
+/* Shared-core formatter and key-save edges (cross-platform)          */
+/* ------------------------------------------------------------------ */
+
+/* The text formatters and the password-protected key save are shared by
+ * every platform, so these legs are exercised without the POSIX-only
+ * environment assumptions used above. */
+void test_mcdc_r3_shared_fi(void) {
+#if defined(NODELOCK_FAULT_INJECTION)
+    nl_keypair keypair;
+    nl_key key;
+    nl_node_request request;
+    nl_machine machine;
+    const char *ids[1];
+    char text[8192];
+    char *path;
+    size_t len = 0;
+
+    nl_fi_reset();
+    memset(&keypair, 0, sizeof(keypair));
+    CHECK_STATUS(nl_keypair_generate(&keypair, 11), NL_OK);
+
+    /* key.c: the public-key formatter reports an encoding error. */
+    memset(&key, 0, sizeof(key));
+    key.kid = keypair.kid;
+    memcpy(key.public_key, keypair.public_key, NL_PUBLIC_KEY_BYTES);
+    nl_fi_fail(NL_FI_SNPRINTF, 0, 1);
+    CHECK_STATUS(nl_key_to_text(&key, text, sizeof(text), &len),
+                 NL_E_BUFFER_TOO_SMALL);
+    nl_fi_reset();
+
+    /* node.c: the node-request formatter reports an encoding error. */
+    nl_test_make_machine(&machine);
+    nl_test_make_request(&machine, &request);
+    nl_fi_fail(NL_FI_SNPRINTF, 0, 1);
+    CHECK_STATUS(nl_node_request_to_text(&request, text, sizeof(text), &len),
+                 NL_E_BUFFER_TOO_SMALL);
+    nl_fi_reset();
+
+    /* sign.c: the CRL formatter reports an encoding error after the
+     * signature and both base64 fields have been produced. */
+    ids[0] = "lic-shared";
+    nl_fi_fail(NL_FI_SNPRINTF, 0, 1);
+    CHECK_STATUS(nl_crl_issue(&keypair, ids, 1u, 1700000000, 1800000000, text,
+                              sizeof(text), &len),
+                 NL_E_BUFFER_TOO_SMALL);
+    nl_fi_reset();
+
+    /* sign.c: the password-protected save draws a KDF salt and then an AEAD
+     * nonce; either random draw failing aborts the save. */
+    path = nl_test_temp_path("r3-shared-key.txt");
+    nl_test_remove(path);
+    nl_fi_fail_at(NL_FI_RANDOM, 0, 1);
+    CHECK_STATUS(nl_keypair_save(&keypair, path, "pass-phrase"),
+                 NL_E_CRYPTO);
+    nl_fi_reset();
+    nl_fi_fail_at(NL_FI_RANDOM, 0, 2);
+    CHECK_STATUS(nl_keypair_save(&keypair, path, "pass-phrase"),
+                 NL_E_CRYPTO);
+    nl_fi_reset();
+    nl_test_remove(path);
+
+    nl_machine_release(&machine);
+
+    /* fingerprint.c: a TPM that is present but cannot produce an EK hash
+     * contributes no tpm_ek component; a working EK hash adds one. */
+    {
+        size_t i;
+        int have_ek;
+
+        nl_fi_reset();
+        nl_fi_set_tpm_available(1);
+        nl_fi_fail(NL_FI_TPM_EK, 0, 1);
+        memset(&machine, 0, sizeof(machine));
+        CHECK_STATUS(nl_machine_collect(&machine, 0), NL_OK);
+        CHECK_INT(machine.tpm_available, 1);
+        for (i = 0; i < machine.part_count; ++i) {
+            CHECK(strcmp(machine.parts[i].name, "tpm_ek") != 0);
+        }
+        nl_machine_release(&machine);
+
+        nl_fi_reset();
+        nl_fi_set_tpm_available(1);
+        memset(&machine, 0, sizeof(machine));
+        CHECK_STATUS(nl_machine_collect(&machine, 0), NL_OK);
+        CHECK_INT(machine.tpm_available, 1);
+        have_ek = 0;
+        for (i = 0; i < machine.part_count; ++i) {
+            if (strcmp(machine.parts[i].name, "tpm_ek") == 0) {
+                have_ek = 1;
+            }
+        }
+        CHECK_INT(have_ek, 1);
+        nl_machine_release(&machine);
+    }
+
+    nl_keypair_free(&keypair);
     nl_fi_reset();
 #else
     (void)0;

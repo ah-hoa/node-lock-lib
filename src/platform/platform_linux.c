@@ -753,6 +753,15 @@ static int nl_linux_read_small(const char *path, char *out, size_t cap) {
     return n > 0;
 }
 
+#ifdef NODELOCK_FAULT_INJECTION
+/* Test-only: drive the real-file trimming path of the small-file reader with
+ * a caller-supplied path.  Production callers always use fixed system paths,
+ * so the trailing-whitespace legs are otherwise unreachable from tests. */
+int nl_fi_linux_read_small(const char *path, char *out, size_t cap) {
+    return nl_linux_read_small(path, out, cap);
+}
+#endif
+
 static int nl_linux_cpu_id(char *out, size_t cap) {
     FILE *f = nl_os_fopen("/proc/cpuinfo", "r");
     char line[512];

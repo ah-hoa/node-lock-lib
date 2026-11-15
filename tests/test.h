@@ -183,6 +183,7 @@ void test_mcdc_r3_machine_id_nul(void);
 void test_mcdc_r3_license_tags(void);
 void test_mcdc_r3_store_records(void);
 void test_mcdc_r3_license_opts(void);
+void test_mcdc_r3_shared_fi(void);
 
 void test_fault_api(void);
 void test_fault_random(void);
