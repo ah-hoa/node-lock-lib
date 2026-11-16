@@ -182,6 +182,11 @@ nl_status nl_str_copy(char *dst, size_t cap, const char *src);
 nl_status nl_tlv_copy_str(char *dst, size_t cap,
                           const uint8_t *src, size_t len);
 int nl_is_valid_app_name(const char *name);
+/* Map a product id to a safe store-directory key.  A valid app name is used
+ * verbatim; anything else becomes "p-" followed by the base64url encoding of
+ * its BLAKE2b-256 hash, so arbitrary product ids cannot traverse the
+ * filesystem or silently disable the store. */
+nl_status nl_store_key(const char *product_id, char *out, size_t cap);
 nl_status nl_generate_id(char *out, size_t cap);
 nl_status nl_parse_i64(const char *s, int64_t *out);
 nl_status nl_parse_u32(const char *s, uint32_t *out);
@@ -238,6 +243,14 @@ void nl_clock_apply(int64_t now, int64_t last_seen, int64_t tolerance,
 nl_status nl_store_crl_pin_read(nl_store *store, int64_t *issued_at,
                                 int *found);
 nl_status nl_store_crl_pin_write(nl_store *store, int64_t issued_at);
+
+/* Deterministic variant of nl_check() that trusts @p now_unix.  Public callers
+ * must use nl_check(), which validates the supplied time against the platform
+ * clock; this entry point exists for tests. */
+nl_status nl_check_at(const char *license_input,
+                      const nl_verify_options *opts,
+                      int64_t now_unix,
+                      nl_license_info *out_info);
 
 nl_status nl_node_request_parse_payload(nl_node_request *req,
                                         const uint8_t *payload, size_t len);

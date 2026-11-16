@@ -1400,18 +1400,18 @@ void test_mcdc_r3_license_opts(void) {
 
     /* nl_check with NULL options cannot verify the signature. */
     memset(&info, 0, sizeof(info));
-    CHECK_STATUS(nl_check(text, NULL, 1700000010, &info),
+    CHECK_STATUS(nl_check_at(text, NULL, 1700000010, &info),
                  NL_E_INVALID_ARGUMENT);
 
     /* First check stores the clock high-water mark (and its anchor). */
     memset(&info, 0, sizeof(info));
-    CHECK_STATUS(nl_check(text, &opts, 1700000010, &info), NL_OK);
+    CHECK_STATUS(nl_check_at(text, &opts, 1700000010, &info), NL_OK);
     CHECK_INT(info.store_available, 1);
     CHECK_INT(info.clock_rollback_detected, 0);
 
     /* A backwards jump fails by default. */
     memset(&info, 0, sizeof(info));
-    CHECK_STATUS(nl_check(text, &opts, 1700000005, &info),
+    CHECK_STATUS(nl_check_at(text, &opts, 1700000005, &info),
                  NL_E_CLOCK_ROLLBACK);
 
     /* A damaged clock record is reported as tampering (anchor still
@@ -1423,12 +1423,12 @@ void test_mcdc_r3_license_opts(void) {
                  NL_OK);
     r3_make_opts(&opts, &key, 0);
     memset(&info, 0, sizeof(info));
-    CHECK_STATUS(nl_check(text, &opts, 1700000010, &info), NL_E_TAMPERED);
+    CHECK_STATUS(nl_check_at(text, &opts, 1700000010, &info), NL_E_TAMPERED);
 
     /* Opting out of rollback enforcement lets the check proceed. */
     r3_make_opts(&opts, &key, NL_VERIFY_FLAG_IGNORE_CLOCK_ROLLBACK);
     memset(&info, 0, sizeof(info));
-    CHECK_STATUS(nl_check(text, &opts, 1700000010, &info), NL_OK);
+    CHECK_STATUS(nl_check_at(text, &opts, 1700000010, &info), NL_OK);
     CHECK_INT(info.store_available, 1);
 
     /* --- CRL pin freshness ----------------------------------------- */
@@ -1437,25 +1437,26 @@ void test_mcdc_r3_license_opts(void) {
     crl_opts.crl_data = (const uint8_t *)crl_text;
     crl_opts.crl_len = crl_len;
     memset(&info, 0, sizeof(info));
-    CHECK_STATUS(nl_check(text, &crl_opts, 1700000100, &info), NL_OK);
+    CHECK_STATUS(nl_check_at(text, &crl_opts, 1700000100, &info), NL_OK);
 
     /* An older CRL is rejected as a rollback attempt. */
     crl_opts.crl_data = (const uint8_t *)old_crl_text;
     crl_opts.crl_len = old_crl_len;
     memset(&info, 0, sizeof(info));
-    CHECK_STATUS(nl_check(text, &crl_opts, 1700000100, &info),
+    CHECK_STATUS(nl_check_at(text, &crl_opts, 1700000100, &info),
                  NL_E_CRL_ROLLBACK);
 
     /* A CRL payload that cannot be parsed aborts the check. */
     crl_opts.crl_data = (const uint8_t *)"NLCRL1";
     crl_opts.crl_len = 6;
     memset(&info, 0, sizeof(info));
-    CHECK_STATUS(nl_check(text, &crl_opts, 1700000100, &info),
+    CHECK_STATUS(nl_check_at(text, &crl_opts, 1700000100, &info),
                  NL_E_MALFORMED);
 
     /* --- store-unavailable leg ------------------------------------- */
-    /* A fresh product directory that cannot be created: no store, so the
-     * clock and CRL-pin blocks are both skipped and the check passes. */
+    /* A fresh product directory that cannot be created: the store is
+     * unavailable, so the check fails closed instead of silently skipping
+     * clock and CRL-pin protection. */
     {
         nl_keypair kp2;
         nl_key kp2_key;
@@ -1492,7 +1493,7 @@ void test_mcdc_r3_license_opts(void) {
         opts.crl_len = crl2_len;
         nl_fi_fail_once(NL_FI_MKDIR, EACCES);
         memset(&info, 0, sizeof(info));
-        CHECK_STATUS(nl_check(text2, &opts, 1700000100, &info), NL_OK);
+        CHECK_STATUS(nl_check_at(text2, &opts, 1700000100, &info), NL_E_IO);
         CHECK_INT(info.store_available, 0);
         nl_fi_reset();
 

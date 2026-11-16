@@ -39,6 +39,7 @@ const char *nl_status_string(nl_status status) {
     case NL_E_PRODUCT_MISMATCH: return "product mismatch";
     case NL_E_KEY_MISMATCH: return "signing key does not match the pinned key";
     case NL_E_CRL_ROLLBACK: return "older CRL than the recorded one";
+    case NL_E_CRL_REQUIRED: return "a CRL is required by the stored pin";
     default: return "unknown error";
     }
 }
@@ -100,6 +101,11 @@ int nl_is_valid_app_name(const char *name) {
     }
     len = strlen(name);
     if (len == 0 || len > 63) {
+        return 0;
+    }
+    /* "." and ".." are syntactically valid here but name directories when
+     * used as a path component, so they must never select a store. */
+    if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) {
         return 0;
     }
     for (i = 0; i < len; ++i) {

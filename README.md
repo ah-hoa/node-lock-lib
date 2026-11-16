@@ -24,7 +24,8 @@ both a C API and a header-only C++17 RAII wrapper.
   freshness pin so a replayed or rolled-back CRL is rejected.
 - **Clock-tamper resistant by default** — a machine-bound high-water-mark
   store and monotonic anchors detect wall-clock rollback; rollback is fatal
-  unless explicitly tolerated.
+  unless explicitly tolerated, and caller-supplied evaluation times are
+  validated against the platform clock.
 - **VM-direction aware** — a licence issued on physical hardware fails inside
   a VM (and vice versa) unless the vendor opts in.
 - **TPM aware** — TPM endorsement keys can join the fingerprint and TPM
@@ -410,10 +411,16 @@ protection:
   `$XDG_CONFIG_HOME/nodelock/<app>/anchor` on Linux);
 - a **CRL freshness pin** recording the newest CRL `issued_at` that any check
   has accepted. A replayed or older CRL is rejected with
-  `NL_E_CRL_ROLLBACK` even if the anchor store was wiped.
+  `NL_E_CRL_ROLLBACK` even if the anchor store was wiped. Once a CRL has been
+  accepted, omitting it returns `NL_E_CRL_REQUIRED` instead of silently
+  disabling revocation.
 
 An anchor newer than the clock record wins (and marks the clock store
-tampered); if both sources are missing the check proceeds normally.
+tampered); if both sources are missing the check proceeds normally. Deleting
+**both** the clock record and its anchor resets the first-run state, so an
+attacker with full control of the machine can start from a lower time. Closing
+that gap requires a TPM NV monotonic counter; the current offline design does
+not claim to prevent it.
 
 On each check the stored high-water mark is compared with the current time. A
 backwards jump larger than `clock_rollback_tolerance` sets
@@ -433,8 +440,12 @@ The store lives under:
   `~/.local/share/nodelock/<app>`.
 
 The app name must be a safe directory name (letters, digits, `.`, `_`, `-`,
-1–63 characters). `nl_check` derives it from `product_id`, so a product id that
-cannot name a directory simply disables the store (`info.store_available == 0`).
+1–63 characters, and not `.` or `..`). `nl_check` derives the store key from
+`product_id`: safe ids are used verbatim, while any other id is mapped to a
+stable `p-<base64url(BLAKE2b-256(product_id))>` key. A product id can therefore
+never traverse the filesystem or silently disable the store. If the store
+cannot be opened, `nl_check` fails closed rather than skipping clock and CRL
+protection.
 
 ## TPM behaviour
 
@@ -661,6 +672,13 @@ The generated site is written to `build/docs/html/index.html`. Doxygen uses
   is not silently accepted.
 - `NL_VERIFY_FLAG_NO_SIGNATURE` and `NL_VERIFY_FLAG_IGNORE_CLOCK_ROLLBACK`
   are for inspection and debugging. Never enable them in an enforcement path.
+- Pass `now_unix = 0` to `nl_check` in production. A non-zero value is accepted
+  only when it is within 300 seconds of the platform clock and is then replaced
+  by platform time, so callers cannot bypass expiry with an old timestamp.
+- Supply the current CRL on every check after the first accepted one; omitting
+  it returns `NL_E_CRL_REQUIRED`. Also pin `expected_key_hash` and
+  `expected_product_id` so a swapped key or another product's license is
+  rejected.
 - A fingerprint is a convenience binding, not a cryptographic identity. Use
   `strict` where the hardware is stable, and `n-of-m` where it is not; add
   `--strong-required` when weak `cpu_id` evidence alone should never suffice.

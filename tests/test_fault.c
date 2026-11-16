@@ -870,7 +870,7 @@ void test_fault_check(void) {
 
     /* Baseline: the check succeeds and writes a high-water mark. */
     memset(&info, 0, sizeof(info));
-    CHECK_STATUS(nl_check(text, &opts, 1700000010, &info), NL_OK);
+    CHECK_STATUS(nl_check_at(text, &opts, 1700000010, &info), NL_OK);
     CHECK_INT(info.node_matched, 1);
     CHECK_INT(info.store_available, 1);
 
@@ -880,7 +880,7 @@ void test_fault_check(void) {
     nl_fi_path_filter(clock_path);
     nl_fi_fail_once(NL_FI_WRITE, 0);
     memset(&info, 0, sizeof(info));
-    CHECK_STATUS(nl_check(text, &opts, 1700000015, &info), NL_E_IO);
+    CHECK_STATUS(nl_check_at(text, &opts, 1700000015, &info), NL_E_IO);
 
     nl_fi_reset();
     nl_test_anchor_clear(app);

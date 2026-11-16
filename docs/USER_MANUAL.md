@@ -116,9 +116,11 @@ Two consequences matter in practice:
   **not** know which product id your application expected. Your application
   must compare `info.product_id` with its own constant. See
   [section 8.6](#86-the-recommended-check-nl_check).
-- The local clock store is keyed by `product_id` (it becomes a directory name).
-  Applications with different product ids get independent stores; applications
-  that share a product id share one store and one clock record at a time.
+- The local clock store is keyed by `product_id`. Safe ids are used verbatim;
+  other ids are mapped to a stable hashed key, so a product id never selects a
+  path such as `.` or `..`. Applications with different product ids get
+  independent stores; applications that share a product id share one store and
+  one clock record at a time.
 
 The rest of this manual shows both common arrangements in
 [section 6](#6-usage-patterns).
@@ -481,7 +483,10 @@ opts.crl_len = crl_len;
 
 `nl_check` parses and verifies the CRL with the keys in `opts.keys`. A CRL whose
 `expires_at` is in the past is treated as stale and ignored, not as a global
-denial. Reissue the CRL before it expires if you rely on revocation.
+denial. Reissue the CRL before it expires if you rely on revocation. Once a
+check has accepted a CRL, the freshness pin remembers it: a later check that
+omits `crl_data` fails with `NL_E_CRL_REQUIRED` rather than silently skipping
+revocation.
 
 ### 6.8 Virtual machines and CI
 
@@ -1275,8 +1280,9 @@ are length-exact and are never trimmed.
 1. accepts either license text (`NLL1....`) or a file path;
 2. parses and verifies the signature (and checks `expected_key_hash` when set);
 3. collects the local machine;
-4. opens the local store using the license's `product_id`
-   (and `expected_product_id` when set);
+4. opens the local store using a safe key derived from the license's
+   `product_id` (and `expected_product_id` when set); a store-open failure is
+   fatal;
 5. reads the clock high-water mark and applies rollback policy (anchors win
    when they are newer, see section 11.3);
 6. checks time, CRL (including the freshness pin), fingerprint, strong-part
@@ -1316,7 +1322,8 @@ static int verify(const char *license_path, const char *public_key_path,
     opts.expected_product_id = expected_product;
     /* opts.expected_key_hash = pinned_key_fingerprint; (32 bytes) */
 
-    /* now_unix = 0 means "use the current time". */
+    /* Pass 0 in production. Non-zero values are accepted only when close to
+     * the platform clock, and the check then uses platform time. */
     st = nl_check(license_path, &opts, 0, &info);
     if (st != NL_OK) {
         fprintf(stderr, "license: %s\n", nl_status_string(st));
@@ -1354,7 +1361,7 @@ Useful `nl_license_info` fields:
 | `node_matched` | Non-zero after a successful machine check. |
 | `signature_verified` | Non-zero when the signature was checked and valid. |
 | `clock_rollback_detected` | Non-zero when the stored high-water mark is ahead of the clock. |
-| `store_available` | Non-zero when the local store was opened. |
+| `store_available` | Non-zero when the local store was opened. A successful `nl_check` always has a store; failures are returned instead of degrading. |
 
 ### 8.7 Lower-level checks
 
@@ -1381,7 +1388,10 @@ Differences from `nl_check`:
 
 - No local store is opened, read, or written.
 - `now_unix == 0` is **not** converted to the current time; pass an explicit
-  time. (`nl_check` does convert `0`.)
+  time. (`nl_check` converts `0`, and validates any non-zero value against the
+  platform clock.)
+- No CRL freshness pin is consulted, so a caller that uses this API must supply
+  and enforce the CRL itself.
 - The caller is responsible for collecting the machine and freeing objects.
 
 `nl_license_check` order of evaluation:
@@ -1489,9 +1499,13 @@ rollback detection is still per license id because a record for a different id
 is not compared.
 
 The app name must be a safe directory name: 1–63 characters from
-`A-Z a-z 0-9 . _ -`. `nl_check` uses `info.product_id` as the app name. A
-product id that is not a safe directory name disables the store; the check still
-succeeds, with `info.store_available == 0`.
+`A-Z a-z 0-9 . _ -`, and not `.` or `..`. `nl_check` derives the store key from
+`info.product_id`; safe ids are used verbatim, while other ids become
+`p-<base64url(BLAKE2b-256(product_id))>`. This keeps arbitrary product ids in
+the store instead of disabling it, and prevents path traversal. `nl_check`
+fails closed if the store cannot be opened, because skipping it would also skip
+clock and CRL protection. Direct `nl_store_open` callers must still pass a safe
+app name.
 
 ### 8.11 Node request API (vendor and customer)
 
@@ -1735,6 +1749,7 @@ output buffer has room for the NUL terminator.
 | `20` | `NL_E_PRODUCT_MISMATCH` | The license's product id differs from `expected_product_id` in the verify options. |
 | `21` | `NL_E_KEY_MISMATCH` | The signing key differs from the pinned fingerprint in `expected_key_hash`. |
 | `22` | `NL_E_CRL_ROLLBACK` | The supplied CRL is older than the freshness pin recorded by a previous check. |
+| `23` | `NL_E_CRL_REQUIRED` | A previous check accepted a CRL, but this check supplied none. |
 
 Since 1.1.0 the verification options carry two new optional pins (see
 section 8.6): `expected_product_id` and `expected_key_hash`.
@@ -1886,16 +1901,19 @@ Files:
 - `crl.bin` — protected CRL freshness pin (the newest `issued_at` any check
   has accepted).
 
-`<app>` is the app name passed to `nl_store_open`, or the license's
-`product_id` when `nl_check` opens the store. It must be 1–63 characters from
-`A-Z a-z 0-9 . _ -`. If the product id contains other characters (for example
-spaces or slashes), `nl_check` continues without a store and reports
-`store_available == 0`.
+`<app>` is the app name passed to `nl_store_open`, or the safe key derived from
+the license's `product_id` when `nl_check` opens the store. Direct app names
+must be 1–63 characters from `A-Z a-z 0-9 . _ -`, and not `.` or `..`.
+`nl_check` maps any other product id to
+`p-<base64url(BLAKE2b-256(product_id))>` instead of disabling the store.
 
 ### 11.2 Clock rollback behaviour
 
 On each `nl_check`:
 
+0. Validate `now_unix`: `0` means platform time; any non-zero value must be
+   within 300 seconds of the platform clock and is then replaced by platform
+   time, so a caller cannot bypass expiry with an old timestamp.
 1. Read the stored `last_seen` for the license id.
 2. If `last_seen > now`, set the effective time to `last_seen`.
 3. If `last_seen - now > clock_rollback_tolerance`, set
@@ -1919,8 +1937,11 @@ Related options:
   built in since 1.1.0.
 - `NL_VERIFY_FLAG_IGNORE_CLOCK_ROLLBACK` — report but do not fail.
 
-A missing or malformed clock record does not block a valid license; it simply
-means no rollback comparison is possible until the next successful write.
+A missing clock record does not block a valid license; it simply means no
+rollback comparison is possible until the next successful write. A malformed or
+unreadable record is treated as tampering (`NL_E_TAMPERED`) when an anchor can
+still bound the clock. If the store cannot be opened at all, the check fails
+closed.
 
 ### 11.3 Anchors and the CRL freshness pin
 
@@ -1945,6 +1966,10 @@ Behaviour worth knowing:
 - A CRL older than the pinned `issued_at` is rejected with
   `NL_E_CRL_ROLLBACK`, even if the CRL itself is validly signed and not yet
   expired. Passing a genuinely newer CRL updates the pin.
+- Once a pin exists, a check without a CRL fails with `NL_E_CRL_REQUIRED`.
+- Deleting both the clock record and its anchor resets first-run state. A
+  determined local administrator can therefore start from a lower clock; a TPM
+  NV monotonic counter would be needed to close that gap.
 
 ### 11.4 Protection methods
 
@@ -2068,17 +2093,18 @@ The high-water mark detects casual rollback, and since 1.1.0 its anchors
 survive deletion of the store directory. On Linux without a TPM, root can
 still edit the record and its anchors. On Windows, DPAPI protects against
 other users but not against an administrator with full control of the
-machine. Treat offline expiry as a commercial control, not a high-security
-guarantee.
+machine. Deleting **both** the clock record and its anchor resets first-run
+state; only a TPM NV monotonic counter would close that gap. Treat offline
+expiry as a commercial control, not a high-security guarantee.
 
 ### 12.8 Revocation limits
 
 Revocation only works if the client receives the CRL. If the application is
 fully offline and never updates its CRL, a revoked license continues to work.
-Since 1.1.0 a replayed *older* CRL is rejected via the freshness pin, but the
-pin cannot force a client to download a new list. Design your update channel
-accordingly, and use short CRL expiry windows if you need revocation to be
-meaningful.
+Since 1.1.0 a replayed *older* CRL is rejected via the freshness pin and an
+omitted CRL after a pin exists returns `NL_E_CRL_REQUIRED`, but the pin cannot
+force a client to download a new list. Design your update channel accordingly,
+and use short CRL expiry windows if you need revocation to be meaningful.
 
 ### 12.9 Anti-tampering
 

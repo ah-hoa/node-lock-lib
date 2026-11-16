@@ -127,6 +127,15 @@ void test_license_vm_direction(void);
 void test_license_crl_rollback(void);
 void test_license_tamper(void);
 
+void test_security_store_fail_closed(void);
+void test_security_path_traversal(void);
+void test_security_null_keys(void);
+void test_security_caller_time(void);
+void test_security_crl_omission(void);
+void test_security_unpinned_key(void);
+void test_security_debug_flags(void);
+void test_security_clock_reset_limitation(void);
+
 void test_crl_roundtrip(void);
 void test_crl_growth(void);
 void test_crl_errors(void);

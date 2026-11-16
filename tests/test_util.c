@@ -386,6 +386,10 @@ void test_app_name(void) {
     CHECK_INT(nl_is_valid_app_name(""), 0);
     CHECK_INT(nl_is_valid_app_name("bad/name"), 0);
     CHECK_INT(nl_is_valid_app_name(NULL), 0);
+    /* Directory traversal segments must never select a store. */
+    CHECK_INT(nl_is_valid_app_name("."), 0);
+    CHECK_INT(nl_is_valid_app_name(".."), 0);
+    CHECK_INT(nl_is_valid_app_name("..."), 1);
 }
 
 void test_clock_apply(void) {

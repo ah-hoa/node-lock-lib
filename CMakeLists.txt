@@ -255,6 +255,7 @@ if(NODELOCK_BUILD_TESTS)
         tests/test_key.c
         tests/test_node.c
         tests/test_license.c
+        tests/test_security.c
         tests/test_crl.c
         tests/test_sign.c
         tests/test_store.c

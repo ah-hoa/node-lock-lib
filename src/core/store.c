@@ -47,6 +47,32 @@ static nl_status nl_join_path(char *dst, size_t cap, const char *dir,
     return NL_OK;
 }
 
+nl_status nl_store_key(const char *product_id, char *out, size_t cap) {
+    uint8_t hash[NL_CRYPTO_HASH_BYTES];
+    char encoded[48];
+    size_t encoded_len = 0;
+    int written;
+    nl_status st;
+
+    if (product_id == NULL || out == NULL || cap == 0) {
+        return NL_E_INVALID_ARGUMENT;
+    }
+    if (nl_is_valid_app_name(product_id)) {
+        return nl_str_copy(out, cap, product_id);
+    }
+    nl_crypto_hash(hash, product_id, strlen(product_id));
+    st = nl_b64url_encode(hash, sizeof(hash), encoded, sizeof(encoded),
+                          &encoded_len);
+    if (st != NL_OK) {
+        return st;
+    }
+    written = snprintf(out, cap, "p-%s", encoded);
+    if (written < 0 || (size_t)written >= cap) {
+        return NL_E_BUFFER_TOO_SMALL;
+    }
+    return NL_OK;
+}
+
 nl_status nl_store_open(nl_store **out, const char *app_name) {
     nl_store *store;
     nl_status st;

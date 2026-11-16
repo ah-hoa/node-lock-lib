@@ -86,7 +86,8 @@ typedef enum nl_status {
     NL_E_TPM = 19,                /**< TPM operation failed or a required TPM is unavailable. */
     NL_E_PRODUCT_MISMATCH = 20,   /**< License product id differs from @c expected_product_id. */
     NL_E_KEY_MISMATCH = 21,       /**< Signing key differs from the pinned key hash. */
-    NL_E_CRL_ROLLBACK = 22        /**< CRL is older than a previously seen CRL. */
+    NL_E_CRL_ROLLBACK = 22,       /**< CRL is older than a previously seen CRL. */
+    NL_E_CRL_REQUIRED = 23        /**< A CRL was accepted before, but none was supplied now. */
 } nl_status;
 
 /**
@@ -182,9 +183,10 @@ typedef struct nl_license_info {
  * @c sizeof(nl_verify_options) before passing it to the library. A
  * @c struct_size other than @c sizeof(nl_verify_options), negative tolerance
  * values, or unknown NL_VERIFY_FLAG_* bits are rejected with
- * NL_E_INVALID_ARGUMENT. @c keys may be NULL when @c key_count is zero or
- * when NL_VERIFY_FLAG_NO_SIGNATURE is set. @c crl_data is optional; when
- * supplied, it is parsed and enforced by nl_check() and nl_license_check().
+ * NL_E_INVALID_ARGUMENT. @c keys must point to @c key_count entries; a NULL
+ * @c keys is accepted only when @c key_count is zero. @c crl_data is optional
+ * on the first check; once a CRL has been accepted, nl_check() requires one
+ * and returns NL_E_CRL_REQUIRED when it is omitted.
  *
  * @c expected_product_id (optional) makes the library reject a license for a
  * different product instead of leaving the comparison to the application.
@@ -379,11 +381,17 @@ void nl_license_free(nl_license *license);
  * enforces the product id, applies strict clock-rollback protection backed by
  * a second "anchor" record, checks time/CRL (with CRL freshness anchoring)/
  * fingerprint/VM direction, and writes the new high-water mark on success.
- * A failing high-water-mark write is an error (fail closed).
+ * A failing high-water-mark write or an unavailable rollback store is an
+ * error (fail closed), because the check must not silently lose clock or
+ * revocation protection. When a CRL was previously accepted, omitting it now
+ * returns NL_E_CRL_REQUIRED.
  *
  * @param license_input License text or file path.
  * @param opts Verification options.
- * @param now_unix Evaluation time; 0 means "use the current time".
+ * @param now_unix Evaluation time. Pass 0 to use the platform clock. A
+ *        non-zero value is accepted only when it is within 300 seconds of
+ *        the platform clock; the check then uses platform time. This stops
+ *        callers from bypassing expiry with an old timestamp.
  * @param out_info Receives the decoded terms and check results.
  * @return NL_OK or another nl_status value. */
 nl_status nl_check(const char *license_input,

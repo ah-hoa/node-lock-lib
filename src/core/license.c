@@ -30,6 +30,10 @@ nl_status nl_opts_check(const nl_verify_options *opts) {
     if (opts->clock_skew_seconds < 0 || opts->clock_rollback_tolerance < 0) {
         return NL_E_INVALID_ARGUMENT;
     }
+    /* A non-zero count with no array would dereference NULL in nl_find_key. */
+    if (opts->keys == NULL && opts->key_count != 0) {
+        return NL_E_INVALID_ARGUMENT;
+    }
     if ((opts->flags & ~NL_VERIFY_FLAGS_KNOWN) != 0u) {
         return NL_E_INVALID_ARGUMENT;
     }
@@ -609,10 +613,33 @@ nl_status nl_license_check_text(const char *text,
     return st;
 }
 
+/* Public callers may pass 0 ("use platform time") or a value that closely
+ * matches the platform clock.  Anything else is a caller-controlled expiry
+ * bypass, so it is rejected; the validated call then uses platform time. */
+#define NL_CHECK_TIME_TOLERANCE 300
+
 nl_status nl_check(const char *license_input,
                    const nl_verify_options *opts,
                    int64_t now_unix,
                    nl_license_info *out_info) {
+    if (now_unix < 0) {
+        return NL_E_INVALID_ARGUMENT;
+    }
+    if (now_unix != 0) {
+        int64_t platform_now = nl_platform_time_unix();
+        if (platform_now <= 0 ||
+            now_unix < platform_now - NL_CHECK_TIME_TOLERANCE ||
+            now_unix > platform_now + NL_CHECK_TIME_TOLERANCE) {
+            return NL_E_INVALID_ARGUMENT;
+        }
+    }
+    return nl_check_at(license_input, opts, 0, out_info);
+}
+
+nl_status nl_check_at(const char *license_input,
+                      const nl_verify_options *opts,
+                      int64_t now_unix,
+                      nl_license_info *out_info) {
     nl_license *license = NULL;
     nl_machine machine;
     nl_store *store = NULL;
@@ -623,6 +650,7 @@ nl_status nl_check(const char *license_input,
     int clock_tampered = 0;
     nl_status st;
     const char *store_app;
+    char store_key[64];
 
     if (license_input == NULL) {
         return NL_E_INVALID_ARGUMENT;
@@ -674,9 +702,23 @@ nl_status nl_check(const char *license_input,
         }
         store_app = opts->expected_product_id;
     }
-    if (nl_store_open(&store, store_app) == NL_OK) {
+    st = nl_store_key(store_app, store_key, sizeof(store_key));
+    if (st != NL_OK) {
+        nl_machine_release(&machine);
+        nl_license_free(license);
+        return st;
+    }
+    st = nl_store_open(&store, store_key);
+    if (st != NL_OK) {
+        /* Fail closed: without the rollback store the clock and CRL
+         * protections cannot run, so a check must not silently pass. */
+        nl_machine_release(&machine);
+        nl_license_free(license);
+        return st;
+    }
+    info.store_available = 1;
+    {
         int64_t last_seen = 0;
-        info.store_available = 1;
         st = nl_store_clock_read_ex(store, info.license_id, &last_seen,
                                     &clock_tampered);
         if (st == NL_OK) {
@@ -707,21 +749,37 @@ nl_status nl_check(const char *license_input,
     }
 
     /* CRL freshness: pin the newest issued_at we have accepted so a rolled
-     * back (older, previously valid) or replayed CRL is rejected. */
-    if (opts != NULL && opts->crl_data != NULL && opts->crl_len != 0 &&
-        store != NULL) {
-        nl_crl *crl = NULL;
+     * back (older, previously valid) or replayed CRL is rejected.  Once a CRL
+     * has been accepted, omitting it must not silently disable revocation. */
+    {
         int64_t pin = 0;
         int have_pin = 0;
-        st = nl_crl_parse(opts->crl_data, opts->crl_len, opts, &crl);
-        if (st != NL_OK) {
+        /* nl_opts_check() guarantees that a non-NULL CRL pointer has a
+         * non-zero length. */
+        int have_crl = opts != NULL && opts->crl_data != NULL;
+        st = nl_store_crl_pin_read(store, &pin, &have_pin);
+        if (st != NL_OK && st != NL_E_NOT_FOUND) {
             nl_store_close(store);
             nl_machine_release(&machine);
             nl_license_free(license);
-            return st;
+            return st == NL_E_MALFORMED ? NL_E_TAMPERED : st;
         }
-        st = nl_store_crl_pin_read(store, &pin, &have_pin);
-        if (st == NL_OK || st == NL_E_NOT_FOUND) {
+        if (!have_crl) {
+            if (have_pin) {
+                nl_store_close(store);
+                nl_machine_release(&machine);
+                nl_license_free(license);
+                return NL_E_CRL_REQUIRED;
+            }
+        } else {
+            nl_crl *crl = NULL;
+            st = nl_crl_parse(opts->crl_data, opts->crl_len, opts, &crl);
+            if (st != NL_OK) {
+                nl_store_close(store);
+                nl_machine_release(&machine);
+                nl_license_free(license);
+                return st;
+            }
             if (have_pin && crl->issued_at < pin) {
                 nl_crl_free(crl);
                 nl_store_close(store);
@@ -739,18 +797,18 @@ nl_status nl_check(const char *license_input,
                     return st;
                 }
             }
+            nl_crl_free(crl);
         }
-        nl_crl_free(crl);
     }
 
     st = nl_license_check(license, &machine, effective_now, opts, &info);
     /* nl_license_check rewrites out_info from the parsed license, so restore
      * the store/clock status gathered above. */
     if (st == NL_OK) {
-        info.store_available = store != NULL ? 1 : 0;
+        info.store_available = 1;
         info.clock_rollback_detected = clock_rollback;
     }
-    if (st == NL_OK && store != NULL) {
+    if (st == NL_OK) {
         /* Fail closed: a high-water mark we cannot persist lets a later
          * rollback go unnoticed. */
         st = nl_store_clock_write(store, info.license_id, effective_now);
@@ -761,9 +819,7 @@ nl_status nl_check(const char *license_input,
     if (out_info != NULL) {
         *out_info = info;
     }
-    if (store != NULL) {
-        nl_store_close(store);
-    }
+    nl_store_close(store);
     nl_machine_release(&machine);
     nl_license_free(license);
     return st;

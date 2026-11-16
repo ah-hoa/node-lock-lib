@@ -569,8 +569,13 @@ void test_mcdc_version(void) {
         expected = (i >= 'a' && i <= 'z') || (i >= 'A' && i <= 'Z') ||
                    (i >= '0' && i <= '9') || i == '.' || i == '_' ||
                    i == '-';
+        /* "." alone is a traversal segment, not a usable app name. */
+        if (i == '.') {
+            expected = 0;
+        }
         CHECK_INT(nl_is_valid_app_name(text), expected);
     }
+    CHECK_INT(nl_is_valid_app_name(".."), 0);
 
     /* String copy guards. */
     CHECK_STATUS(nl_str_copy(NULL, sizeof(dst), "x"), NL_E_INVALID_ARGUMENT);

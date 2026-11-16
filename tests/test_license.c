@@ -683,7 +683,7 @@ void test_license_check_store(void) {
 
     /* First check stores the high-water mark. */
     memset(&info, 0, sizeof(info));
-    CHECK_STATUS(nl_check(text, &opts, 1700000010, &info), NL_OK);
+    CHECK_STATUS(nl_check_at(text, &opts, 1700000010, &info), NL_OK);
     CHECK_INT(info.node_matched, 1);
     CHECK_INT(info.store_available, 1);
     CHECK_INT(info.clock_rollback_detected, 0);
@@ -691,28 +691,28 @@ void test_license_check_store(void) {
     /* A backwards jump fails by default: strict handling needs no flag. */
     opts.flags = 0;
     memset(&info, 0, sizeof(info));
-    CHECK_STATUS(nl_check(text, &opts, 1700000005, &info),
+    CHECK_STATUS(nl_check_at(text, &opts, 1700000005, &info),
                  NL_E_CLOCK_ROLLBACK);
 
     /* Opting out of rollback enforcement lets the check proceed using the
      * stored high-water mark and reports what happened. */
     opts.flags = NL_VERIFY_FLAG_IGNORE_CLOCK_ROLLBACK;
     memset(&info, 0, sizeof(info));
-    CHECK_STATUS(nl_check(text, &opts, 1700000005, &info), NL_OK);
+    CHECK_STATUS(nl_check_at(text, &opts, 1700000005, &info), NL_OK);
     CHECK_INT(info.clock_rollback_detected, 1);
     CHECK_INT(info.store_available, 1);
 
     /* A tolerance wide enough to cover the delta also suppresses rollback. */
     opts.flags = 0;
     opts.clock_rollback_tolerance = 100;
-    CHECK_STATUS(nl_check(text, &opts, 1700000005, &info), NL_OK);
+    CHECK_STATUS(nl_check_at(text, &opts, 1700000005, &info), NL_OK);
     CHECK_INT(info.clock_rollback_detected, 0);
     opts.clock_rollback_tolerance = 0;
 
     /* The deprecated strict flag stays accepted: on its own it changes
      * nothing because strict handling is already the default. */
     opts.flags = NL_VERIFY_FLAG_STRICT_CLOCK | NL_VERIFY_FLAG_IGNORE_CLOCK_ROLLBACK;
-    CHECK_STATUS(nl_check(text, &opts, 1700000005, &info), NL_OK);
+    CHECK_STATUS(nl_check_at(text, &opts, 1700000005, &info), NL_OK);
     opts.flags = 0;
 
     /* The file-input path uses the same store logic. */
@@ -720,25 +720,42 @@ void test_license_check_store(void) {
     CHECK_STATUS(nl_platform_write_file(path, (const uint8_t *)text,
                                         text_len),
                  NL_OK);
-    CHECK_STATUS(nl_check(path, &opts, 1700000020, &info), NL_OK);
+    CHECK_STATUS(nl_check_at(path, &opts, 1700000020, &info), NL_OK);
     CHECK_INT(info.node_matched, 1);
     nl_test_remove(path);
 
-    /* A product id that cannot name a store directory still verifies; the
-     * clock record is simply unavailable. */
+    /* A product id that cannot name a store directory is mapped to a stable
+     * hashed key, so the clock record stays available. */
     {
         nl_issue_terms bad_terms;
         char bad_text[NL_MAX_TEXT_BYTES];
         size_t bad_len = 0;
+        char bad_key[64];
+        char bad_crl[1200];
+        CHECK_STATUS(nl_store_key("bad product", bad_key, sizeof(bad_key)),
+                     NL_OK);
+        nl_test_anchor_clear(bad_key);
+        CHECK_STATUS(nl_store_open(&store, bad_key), NL_OK);
+        CHECK_STATUS(nl_store_clock_clear(store), NL_OK);
+        nl_store_close(store);
+        store = NULL;
+        nl_test_store_file_path(bad_key, "crl.bin", bad_crl, sizeof(bad_crl));
+        nl_test_remove(bad_crl);
         nl_test_default_terms(&bad_terms, "bad product", NULL, 0);
         bad_terms.license_id = "MCDC-BAD-STORE";
         CHECK_STATUS(nl_issue_to_text(&keypair, &request, &bad_terms, bad_text,
                                       sizeof(bad_text), &bad_len),
                      NL_OK);
         memset(&info, 0, sizeof(info));
-        CHECK_STATUS(nl_check(bad_text, &opts, 1700000030, &info), NL_OK);
-        CHECK_INT(info.store_available, 0);
+        CHECK_STATUS(nl_check_at(bad_text, &opts, 1700000030, &info), NL_OK);
+        CHECK_INT(info.store_available, 1);
         CHECK_INT(info.clock_rollback_detected, 0);
+        nl_test_anchor_clear(bad_key);
+        CHECK_STATUS(nl_store_open(&store, bad_key), NL_OK);
+        CHECK_STATUS(nl_store_clock_clear(store), NL_OK);
+        nl_store_close(store);
+        store = NULL;
+        nl_test_remove(bad_crl);
     }
 
     /* A license that fails the time check still exercises the store-present
@@ -756,14 +773,14 @@ void test_license_check_store(void) {
                                       &expired_len),
                      NL_OK);
         memset(&info, 0, sizeof(info));
-        CHECK_STATUS(nl_check(expired_text, &opts, 1700000030, &info),
+        CHECK_STATUS(nl_check_at(expired_text, &opts, 1700000030, &info),
                      NL_E_EXPIRED);
     }
 
     /* Guard and failure paths. */
-    CHECK_STATUS(nl_check(NULL, &opts, 1700000020, &info),
+    CHECK_STATUS(nl_check_at(NULL, &opts, 1700000020, &info),
                  NL_E_INVALID_ARGUMENT);
-    CHECK(nl_check("mcdc-missing-license-file", &opts, 1700000020, &info) !=
+    CHECK(nl_check_at("mcdc-missing-license-file", &opts, 1700000020, &info) !=
           NL_OK);
 
     CHECK_STATUS(nl_store_open(&store, terms.product_id), NL_OK);
@@ -822,7 +839,7 @@ void test_license_tamper(void) {
 
     /* Establish a first (successful) high-water mark. */
     memset(&info, 0, sizeof(info));
-    CHECK_STATUS(nl_check(text, &opts, 1700000010, &info), NL_OK);
+    CHECK_STATUS(nl_check_at(text, &opts, 1700000010, &info), NL_OK);
     CHECK_INT(info.node_matched, 1);
 
     /* Quietly moving the anchor above the store record is tampering: the
@@ -830,12 +847,12 @@ void test_license_tamper(void) {
      * handling turns that into NL_E_TAMPERED. */
     CHECK_STATUS(nl_platform_anchor_write(app, "TAMPER-1", 1800000000), NL_OK);
     memset(&info, 0, sizeof(info));
-    CHECK_STATUS(nl_check(text, &opts, 1700000010, &info), NL_E_TAMPERED);
+    CHECK_STATUS(nl_check_at(text, &opts, 1700000010, &info), NL_E_TAMPERED);
 
     /* Opting out reports instead of failing. */
     opts.flags = NL_VERIFY_FLAG_IGNORE_CLOCK_ROLLBACK;
     memset(&info, 0, sizeof(info));
-    CHECK_STATUS(nl_check(text, &opts, 1700000010, &info), NL_OK);
+    CHECK_STATUS(nl_check_at(text, &opts, 1700000010, &info), NL_OK);
     CHECK_INT(info.clock_rollback_detected, 1);
     opts.flags = 0;
 
@@ -846,7 +863,7 @@ void test_license_tamper(void) {
     CHECK_STATUS(nl_platform_write_file(clock_file, (const uint8_t *)"junk", 4),
                  NL_OK);
     memset(&info, 0, sizeof(info));
-    CHECK_STATUS(nl_check(text, &opts, 1700000010, &info), NL_E_TAMPERED);
+    CHECK_STATUS(nl_check_at(text, &opts, 1700000010, &info), NL_E_TAMPERED);
 
     /* Restore a clean state for the remaining stores. */
     CHECK_STATUS(nl_store_open(&store, app), NL_OK);
@@ -1157,7 +1174,7 @@ void test_license_crl_rollback(void) {
         nl_verify_options wrong = opts;
         wrong.expected_product_id = "nl-other-product";
         memset(&info, 0, sizeof(info));
-        CHECK_STATUS(nl_check(text, &wrong, 1700000010, &info),
+        CHECK_STATUS(nl_check_at(text, &wrong, 1700000010, &info),
                      NL_E_PRODUCT_MISMATCH);
         CHECK_INT(info.store_available, 0);
     }
@@ -1166,7 +1183,7 @@ void test_license_crl_rollback(void) {
     opts.crl_data = (const uint8_t *)crl_new;
     opts.crl_len = crl_new_len;
     memset(&info, 0, sizeof(info));
-    CHECK_STATUS(nl_check(text, &opts, 1700000010, &info), NL_OK);
+    CHECK_STATUS(nl_check_at(text, &opts, 1700000010, &info), NL_OK);
     CHECK_INT(info.node_matched, 1);
     CHECK_INT(info.store_available, 1);
 
@@ -1175,12 +1192,12 @@ void test_license_crl_rollback(void) {
     opts.crl_data = (const uint8_t *)crl_old;
     opts.crl_len = crl_old_len;
     memset(&info, 0, sizeof(info));
-    CHECK_STATUS(nl_check(text, &opts, 1700000010, &info), NL_E_CRL_ROLLBACK);
+    CHECK_STATUS(nl_check_at(text, &opts, 1700000010, &info), NL_E_CRL_ROLLBACK);
 
     /* The pinned CRL keeps working. */
     opts.crl_data = (const uint8_t *)crl_new;
     opts.crl_len = crl_new_len;
-    CHECK_STATUS(nl_check(text, &opts, 1700000010, &info), NL_OK);
+    CHECK_STATUS(nl_check_at(text, &opts, 1700000010, &info), NL_OK);
 
     /* Bumping to an even newer CRL moves the pin forward. */
     CHECK_STATUS(nl_crl_issue(&keypair, revoked_ids, 1, 1700000100,
@@ -1189,13 +1206,15 @@ void test_license_crl_rollback(void) {
                  NL_OK);
     opts.crl_data = (const uint8_t *)crl_newer;
     opts.crl_len = crl_newer_len;
-    CHECK_STATUS(nl_check(text, &opts, 1700000100, &info), NL_OK);
+    CHECK_STATUS(nl_check_at(text, &opts, 1700000100, &info), NL_OK);
 
-    /* Without a CRL the pin is simply not consulted. */
+    /* Once a CRL has been accepted, omitting it would silently disable
+     * revocation checks, so the check fails closed. */
     opts.crl_data = NULL;
     opts.crl_len = 0;
     opts.expected_product_id = NULL;
-    CHECK_STATUS(nl_check(text, &opts, 1700000100, &info), NL_OK);
+    CHECK_STATUS(nl_check_at(text, &opts, 1700000100, &info),
+                 NL_E_CRL_REQUIRED);
 
     CHECK_STATUS(nl_store_open(&store, terms.product_id), NL_OK);
     CHECK_STATUS(nl_store_clock_clear(store), NL_OK);
