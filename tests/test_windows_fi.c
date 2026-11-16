@@ -495,7 +495,11 @@ void test_windows_fi_platform(void) {
         nl_fi_win_firmware_clear();
     }
 
+#if defined(NODELOCK_TPM)
     /* --- protection integration ------------------------------------- */
+    /* The CNG/TPM backend only exists when NODELOCK_TPM is enabled; the
+     * NODELOCK_TPM=OFF build falls back to DPAPI and never consults the
+     * NCrypt mock, so this block is TPM-only. */
     {
         const wchar_t *kind = L"TPM-Version:2.0 -Level:0";
         uint8_t record[64];
@@ -527,30 +531,12 @@ void test_windows_fi_platform(void) {
         nl_free(protected_data);
         protected_data = NULL;
 
-#if defined(NODELOCK_TPM)
         /* A sealing failure fails closed instead of downgrading to DPAPI. */
         nl_fi_win_ncrypt_encrypt_clear();
         CHECK_STATUS(nl_platform_protect("fi-tpm", payload, sizeof(payload),
                                          &protected_data, &protected_len),
                      NL_E_TPM);
         CHECK(protected_data == NULL);
-#else
-        /* A sealing failure falls back to DPAPI. */
-        nl_fi_win_ncrypt_encrypt_clear();
-        CHECK_STATUS(nl_platform_protect("fi-tpm", payload, sizeof(payload),
-                                         &protected_data, &protected_len),
-                     NL_OK);
-        CHECK(protected_data != NULL && protected_data[0] == 0u);
-        CHECK_STATUS(nl_platform_unprotect("fi-tpm", protected_data,
-                                           protected_len, &back, &back_len),
-                     NL_OK);
-        CHECK_INT(back_len, sizeof(payload));
-        CHECK(back != NULL && memcmp(back, payload, sizeof(payload)) == 0);
-        nl_free(back);
-        back = NULL;
-        nl_free(protected_data);
-        protected_data = NULL;
-#endif
 
         /* A TPM-method record that cannot be unsealed fails closed. */
         {
@@ -563,6 +549,7 @@ void test_windows_fi_platform(void) {
         }
         fi_reset_real_tpm();
     }
+#endif /* NODELOCK_TPM */
 
     fi_restore_env("ProgramData", saved_pd, have_pd);
     fi_restore_env("LOCALAPPDATA", saved_la, have_la);

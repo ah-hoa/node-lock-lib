@@ -167,13 +167,16 @@ void test_tpm_real(void) {
                  NL_E_INVALID_ARGUMENT);
     CHECK_STATUS(nl_platform_unprotect(tpm_app, NULL, 1u, &plain, &plain_len),
                  NL_E_INVALID_ARGUMENT);
-    tpm_check_bad_method();
 
     available = nl_platform_tpm_available();
     if (!available) {
         printf("      (no real TPM on this host; skipping positive checks)\n");
         return;
     }
+
+    /* This needs a TPM in mandatory builds: unprotect rejects the missing
+     * device before it can inspect the method byte. */
+    tpm_check_bad_method();
 
     /* ---- Positive: detection and identity. ---- */
     memset(kind, 0, sizeof(kind));
