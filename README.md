@@ -318,42 +318,33 @@ initialises lazily.
 ```cpp
 #include "nodelock/nodelock.hpp"
 
-#include <cstring>
-
 using namespace nodelock;
 
 int main() {
     Key key = Key::from_text(read_file("vendor.pub"));
-    nl_key raw_key{};
-    raw_key.kid = key.kid;
-    std::memcpy(raw_key.public_key, key.bytes.data(), key.bytes.size());
-
-    nl_verify_options opts{};
-    opts.struct_size = sizeof(opts);
-    opts.keys = &raw_key;
-    opts.key_count = 1;
-    opts.clock_skew_seconds = 300;
-    opts.clock_rollback_tolerance = 300;
-    opts.expected_product_id = "demo-app";
-    /* Set expected_key_hash to the build-time pin for production. */
-
-    nl_license_info info{};
-    nl_status st = nl_check("license.txt", &opts, 0, &info);
+    License lic = License::load_file("license.txt", {key},
+                                     300 /* skew */, 300 /* rollback */, 0,
+                                     "demo-app");
+    LicenseInfo info;
+    /* Pass current signed CRL text here when CRL enforcement is enabled. */
+    nl_status st = lic.check(&info, read_file("revocations.crl"));
     if (st != NL_OK) {
         throw Error(st, "license check");
     }
-    if (!nl_feature_enabled(&info, "pro")) {
+    if (!info.has_feature("pro")) {
         return 1;
     }
     return 0;
 }
 ```
 
-`nl_check()` is shown here because it collects the machine and applies clock
-rollback and CRL protections. The wrapper's `License::check()` is a lower-level
-check against a caller-supplied machine and time; it does not read or update the
-rollback store or enforce CRLs. `License`, `Machine`, and `Key` remain available
-as RAII helpers for integrations that manage those parts themselves.
+The common `License::check(info, crl_text)` path collects the machine and
+applies clock rollback protection, updates the local store, and enforces the
+supplied CRL. Omit `crl_text` when the product does not use CRLs. The lower-level
+`License::check(machine, now, info, ...)` overload remains available for
+integrations that deliberately manage time and machine collection themselves.
+Pass a build-time `expected_key_hash` to `load_file()` in production to pin the
+vendor key.
 
 ## Fingerprint policy
 

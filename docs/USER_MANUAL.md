@@ -1613,13 +1613,14 @@ st = nl_crl_issue(&keypair, revoked, 2, 1767225600, 0,
 
 ### 8.13 C++17 wrapper
 
-The wrapper is header-only and RAII-based. It is a convenience layer over the
-client API; it does not expose signing, CRLs, or the local store.
+The wrapper is header-only and RAII-based. It does not expose signing. The
+common `License::check(info, crl_text)` method uses `nl_check()` to collect the
+machine, enforce clock rollback protection, update the local store, and
+optionally enforce a signed CRL.
 
 ```cpp
 #include "nodelock/nodelock.hpp"
 
-#include <ctime>
 #include <fstream>
 #include <iostream>
 #include <sstream>
@@ -1644,12 +1645,8 @@ int main() {
             300,  /* rollback tolerance */
             0 /* strict clock is the default since 1.1.0 */);
 
-        Machine machine;
         LicenseInfo info;
-        nl_status st = license.check(
-            machine,
-            static_cast<std::int64_t>(std::time(nullptr)),
-            &info);
+        nl_status st = license.check(&info, read_file("revocations.crl"));
 
         if (st != NL_OK) {
             std::cerr << nl_status_string(st) << "\n";
@@ -1674,7 +1671,7 @@ Types:
 | --- | --- |
 | `Key` | `from_text`, `to_text`, `kid`, `bytes`. |
 | `Machine` | Move-only RAII machine collection; `raw()`, `part_count()`, `is_virtual_machine()`, `tpm_available()`, `fingerprint(salt)`. |
-| `License` | Move-only RAII parsed license; `parse`, `load_file`, `check`, `raw()`, `operator bool`. |
+| `License` | Move-only RAII license; `parse`, `load_file`, full and low-level `check` overloads, `raw()`, `operator bool`. |
 | `LicenseInfo` | `raw` (`nl_license_info`), `has_feature`, `version_allowed`, `perpetual`. |
 | `Error` | Exception with `status()` and a message. |
 
@@ -1683,12 +1680,16 @@ Important caveats:
 - `License::parse` and `License::load_file` verify the signature. To parse
   without a signature, pass `NL_VERIFY_FLAG_NO_SIGNATURE` in `flags` and an
   empty key list.
-- `License::check` calls `nl_license_check`, **not** `nl_check`. It does not
-  read or update the local clock store. If you need rollback protection, use
-  the C `nl_check` function, or manage the store with `nl_store_*` and pass an
-  effective time.
-- `License::check` accepts keys for CRL verification, but the wrapper does not
-  accept `crl_data`. Use the C API when enforcing a CRL.
+- `License::check(&info, crl_text)` calls `nl_check()`. It repeats verification
+  from the source retained by `parse()` or `load_file()`, collects the machine,
+  enforces the clock store, and updates the high-water mark. Pass the current
+  CRL text on every check after a CRL has been accepted; omitting it then
+  returns `NL_E_CRL_REQUIRED`.
+- The overload `License::check(machine, now, &info, ...)` remains a lower-level
+  deterministic check. It wraps `nl_license_check()` and does not use the local
+  rollback store or enforce CRLs.
+- The full check retains the source path/text and verification options. A
+  `load_file()` check re-reads the file on each call.
 - `Key` has no file-loading helper; read the file and call `Key::from_text`.
 
 ### 8.14 Lifetime, ownership, and threading
