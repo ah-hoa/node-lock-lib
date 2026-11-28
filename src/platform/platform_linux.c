@@ -595,6 +595,11 @@ nl_status nl_platform_anchor_read(const char *app_name,
     }
     *found = 0;
     *value = 0;
+    /* Invalid record owners cannot have an anchor; keep the platform API's
+     * missing-record convention for these direct low-level calls. */
+    if (!nl_is_valid_app_name(app_name)) {
+        return NL_OK;
+    }
     if (!nl_linux_anchor_path(app_name, path, sizeof(path))) {
         return NL_E_BUFFER_TOO_SMALL;
     }
@@ -629,7 +634,7 @@ nl_status nl_platform_anchor_read(const char *app_name,
     }
     nl_secure_zero(text, len + 1u);
     nl_free(text);
-    return st == NL_OK && !*found ? NL_E_NOT_FOUND : st;
+    return st;
 }
 
 nl_status nl_platform_anchor_write(const char *app_name,

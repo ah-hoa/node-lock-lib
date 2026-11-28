@@ -673,15 +673,17 @@ void test_mcdc_r3_snprintf(void) {
                  NL_E_BUFFER_TOO_SMALL);
     nl_fi_reset();
 
-    /* anchor_read: the anchor-path root snprintf fails. */
+    /* A path construction failure must not be treated as a missing anchor. */
     nl_fi_fail_at(NL_FI_SNPRINTF, 0, 1);
-    CHECK_STATUS(nl_platform_anchor_read(app, "rec", &value, &found), NL_OK);
+    CHECK_STATUS(nl_platform_anchor_read(app, "rec", &value, &found),
+                 NL_E_BUFFER_TOO_SMALL);
     CHECK_INT(found, 0);
     nl_fi_reset();
 
-    /* anchor_read: the anchor-path output snprintf fails. */
+    /* The same fail-closed result applies when formatting the final path. */
     nl_fi_fail_at(NL_FI_SNPRINTF, 0, 2);
-    CHECK_STATUS(nl_platform_anchor_read(app, "rec", &value, &found), NL_OK);
+    CHECK_STATUS(nl_platform_anchor_read(app, "rec", &value, &found),
+                 NL_E_BUFFER_TOO_SMALL);
     CHECK_INT(found, 0);
     nl_fi_reset();
 

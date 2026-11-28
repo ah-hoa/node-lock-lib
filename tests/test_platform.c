@@ -412,7 +412,8 @@ void test_platform_anchor(void) {
     CHECK_INT(found, 0);
 
 #if !defined(_WIN32)
-    /* A corrupt anchor value line is treated as missing, not as an error. */
+    /* A corrupt value for the requested record is an error, not a clean
+     * first-run state that could bypass the high-water mark. */
     {
         char path[1100];
         const char *base = getenv("XDG_CONFIG_HOME");
@@ -423,7 +424,7 @@ void test_platform_anchor(void) {
                                             strlen("rec-a not-a-number\n")),
                      NL_OK);
         CHECK_STATUS(nl_platform_anchor_read(app, "rec-a", &value, &found),
-                     NL_OK);
+                     NL_E_MALFORMED);
         CHECK_INT(found, 0);
         nl_test_anchor_clear(app);
     }
@@ -450,7 +451,7 @@ void test_platform_anchor(void) {
         CHECK_INT(found, 0);
         /* A line for the record but with an unparsable value. */
         CHECK_STATUS(nl_platform_anchor_read(app, "alpha", &value, &found),
-                     NL_OK);
+                     NL_E_MALFORMED);
         CHECK_INT(found, 0);
         /* A valid line inside the file (followed by another line). */
         CHECK_STATUS(nl_platform_anchor_read(app, "beta", &value, &found),
@@ -660,7 +661,7 @@ void test_platform_anchor(void) {
 #endif
 
 #if defined(_WIN32)
-    /* A registry value of the wrong size is treated as missing. */
+    /* A registry value of the wrong size is malformed, not a missing anchor. */
     {
         HKEY key;
         const DWORD junk = 0xDEADBEEFu;
@@ -674,7 +675,7 @@ void test_platform_anchor(void) {
               ERROR_SUCCESS);
         RegCloseKey(key);
         CHECK_STATUS(nl_platform_anchor_read(app, "rec-a", &value, &found),
-                     NL_OK);
+                     NL_E_MALFORMED);
         CHECK_INT(found, 0);
         nl_test_anchor_clear(app);
     }
