@@ -703,7 +703,8 @@ Creates an Ed25519 keypair.
 | `--keypair <path>` | **Required.** Private key file to write. |
 | `--public <path>` | Public key file. Default: `<keypair>.pub`. |
 | `--kid <n>` | Key id, `0`–`65535`. Default `0`. |
-| `--password <text>` | Encrypt the private key with Argon2id. Omit or use an empty string for an unencrypted key. |
+| `--password <text>` | Encrypt the private key with Argon2id. Omit or use an empty string for an unencrypted key. The value may be exposed in process listings, shell history, or logs. |
+| `--password-stdin` | Read one password line from stdin; cannot be combined with `--password`. |
 
 **Examples**
 
@@ -746,7 +747,8 @@ Creates a license from a node request.
 | Option | Meaning |
 | --- | --- |
 | `--keypair <path>` | **Required.** Private key file. |
-| `--password <text>` | Password for an encrypted keypair. |
+| `--password <text>` | Password for an encrypted keypair; may be exposed in process listings, history, or logs. |
+| `--password-stdin` | Read one password line from stdin; cannot be combined with `--password`. |
 | `--request <path>` | Node request file (`NLR1....`). |
 | `--request-text <text>` | Node request text instead of a file. |
 | `--product <id>` | Override the product id from the request. |
@@ -881,7 +883,8 @@ Creates a signed revocation list.
 | Option | Meaning |
 | --- | --- |
 | `--keypair <path>` | **Required.** Private key file. |
-| `--password <text>` | Password for an encrypted keypair. |
+| `--password <text>` | Password for an encrypted keypair; may be exposed in process listings, history, or logs. |
+| `--password-stdin` | Read one password line from stdin; cannot be combined with `--password`. |
 | `--license-id <id>` | Revoked license id. Repeatable; at least one is required; up to 256. |
 | `--issued-at <date\|unix>` | Issue time. Default: now. |
 | `--crl-expires <date\|unix>` | Optional CRL expiry. |
@@ -2029,7 +2032,11 @@ Platform details:
 
 - Keep `vendor.key` offline and out of source control, build artifacts, and
   customer images.
-- Prefer `--password` so the key file is encrypted with Argon2id.
+- Prefer an encrypted key file and use `--password-stdin` to avoid placing the
+  password in process arguments. Feed it from a protected prompt or a secret
+  manager; avoid putting the secret itself in a shell command or CI log.
+  Typing directly into a terminal still echoes input, so use a hidden prompt
+  or protected pipe.
 - Back up the key securely. Losing it means you cannot issue or renew licenses
   under that key id.
 - Use a new key id for rotation; do not reuse an id for different key material.

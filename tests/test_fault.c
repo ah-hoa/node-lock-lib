@@ -512,6 +512,15 @@ void test_fault_store(void) {
     nl_free(file);
     file = NULL;
 
+#if !defined(_WIN32)
+    /* A valid primary clock record must not hide an unreadable anchor. */
+    nl_fi_path_filter("nodelock/nl-fi-store-test/anchor");
+    nl_fi_fail_once(NL_FI_OPEN, 0);
+    CHECK_STATUS(nl_store_clock_read_ex(store, "lic-a", &seen, NULL),
+                 NL_E_IO);
+    nl_fi_path_filter(NULL);
+#endif
+
     /* Unseal failure is reported.  Seal failure fails closed in a
      * mandatory-TPM build and otherwise falls back to the platform
      * protection method and keeps working.  The anchor record from the

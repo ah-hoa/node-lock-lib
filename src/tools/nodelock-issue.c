@@ -13,6 +13,42 @@
 #include <stdlib.h>
 #include <string.h>
 
+#define NL_CLI_PASSWORD_CAP 4096u
+
+/* Read one secret line without placing the password in argv.  The caller
+ * wipes the buffer as soon as the key operation has consumed it. */
+static int read_password_stdin(char *out, size_t cap) {
+    size_t len = 0;
+    int ch;
+    int too_long = 0;
+
+    if (out == NULL || cap < 2u) {
+        return 0;
+    }
+    while ((ch = fgetc(stdin)) != EOF && ch != '\n') {
+        if (len + 1u < cap) {
+            out[len++] = (char)ch;
+        } else {
+            too_long = 1;
+        }
+    }
+    if (ferror(stdin) || too_long) {
+        nl_secure_zero(out, cap);
+        nl_cli_error("could not read password from stdin (maximum %u bytes)",
+                     (unsigned)(cap - 1u));
+        return 0;
+    }
+    if (len > 0 && out[len - 1u] == '\r') {
+        --len;
+    }
+    if (len == 0) {
+        nl_cli_error("password from stdin must not be empty");
+        return 0;
+    }
+    out[len] = '\0';
+    return 1;
+}
+
 typedef struct feature_list {
     char storage[NL_MAX_FEATURES][NL_MAX_FEATURE];
     const char *names[NL_MAX_FEATURES];
@@ -31,10 +67,12 @@ static void usage(void) {
         "  --public <path>      public key file (default: <keypair>.pub)\n"
         "  --kid <n>            key id (default 0)\n"
         "  --password <text>    encrypt the private key with Argon2id\n"
+        "  --password-stdin     read the encryption password from stdin\n"
         "\n"
         "issue options:\n"
         "  --keypair <path>     private key file (required)\n"
         "  --password <text>    key password, if encrypted\n"
+        "  --password-stdin     read the key password from stdin\n"
         "  --request <path>     node request file (NLR1...)\n"
         "  --request-text <t>   node request text instead of a file\n"
         "  --product <id>       override product id (default: request)\n"
@@ -59,6 +97,7 @@ static void usage(void) {
         "crl options:\n"
         "  --keypair <path>     private key file (required)\n"
         "  --password <text>    key password, if encrypted\n"
+        "  --password-stdin     read the key password from stdin\n"
         "  --license-id <id>    revoked license id (repeatable)\n"
         "  --issued-at <date>   issue date (default: today)\n"
         "  --crl-expires <date> optional CRL expiry\n"
@@ -124,6 +163,9 @@ static int cmd_keygen(int argc, char **argv, nl_cli *cli) {
     const char *public_path = NULL;
     char public_path_buf[1024];
     const char *password = NULL;
+    char password_buf[NL_CLI_PASSWORD_CAP] = {0};
+    int password_stdin = 0;
+    int password_used = 0;
     uint16_t kid = 0;
     nl_keypair keypair;
     nl_key key;
@@ -153,6 +195,8 @@ static int cmd_keygen(int argc, char **argv, nl_cli *cli) {
             if (password == NULL) {
                 return 1;
             }
+        } else if (strcmp(arg, "--password-stdin") == 0) {
+            password_stdin = 1;
         } else if (nl_cli_is(arg, "--kid")) {
             const char *v = nl_cli_value(argc, argv, &i, "--kid");
             uint32_t n = 0;
@@ -170,6 +214,10 @@ static int cmd_keygen(int argc, char **argv, nl_cli *cli) {
         nl_cli_error("keygen requires --keypair");
         return 1;
     }
+    if (password_stdin && password != NULL) {
+        nl_cli_error("use only one of --password and --password-stdin");
+        return 1;
+    }
 
     st = nl_init();
     if (st != NL_OK) {
@@ -182,18 +230,27 @@ static int cmd_keygen(int argc, char **argv, nl_cli *cli) {
         nl_cli_print_status("generate keypair", st);
         return 2;
     }
+    if (password_stdin && !read_password_stdin(password_buf,
+                                               sizeof(password_buf))) {
+        nl_keypair_free(&keypair);
+        return 1;
+    }
+    password_used = password_stdin ? password_buf[0] != '\0'
+                                   : password != NULL && password[0] != '\0';
     st = nl_keypair_save(&keypair, keypair_path,
-                         password != NULL && password[0] != '\0' ? password
-                                                                 : NULL);
+                         password_stdin
+                             ? (password_buf[0] != '\0' ? password_buf : NULL)
+                             : (password != NULL && password[0] != '\0'
+                                    ? password
+                                    : NULL));
+    nl_secure_zero(password_buf, sizeof(password_buf));
     if (st != NL_OK) {
         nl_cli_print_status("save keypair", st);
         nl_keypair_free(&keypair);
         return 2;
     }
     nl_cli_info(cli, "wrote private key %s%s", keypair_path,
-                password != NULL && password[0] != '\0'
-                    ? " (Argon2id encrypted)"
-                    : " (unencrypted!)");
+                password_used ? " (Argon2id encrypted)" : " (unencrypted!)");
 
     if (public_path == NULL) {
         snprintf(public_path_buf, sizeof(public_path_buf), "%s.pub",
@@ -266,6 +323,8 @@ static void print_terms(const nl_issue_terms *terms) {
 static int cmd_issue(int argc, char **argv, nl_cli *cli) {
     const char *keypair_path = NULL;
     const char *password = NULL;
+    char password_buf[NL_CLI_PASSWORD_CAP] = {0};
+    int password_stdin = 0;
     const char *request_path = NULL;
     const char *request_text = NULL;
     const char *product = NULL;
@@ -317,6 +376,8 @@ static int cmd_issue(int argc, char **argv, nl_cli *cli) {
             keypair_path = nl_cli_value(argc, argv, &i, "--keypair");
         } else if (nl_cli_is(arg, "--password")) {
             password = nl_cli_value(argc, argv, &i, "--password");
+        } else if (strcmp(arg, "--password-stdin") == 0) {
+            password_stdin = 1;
         } else if (nl_cli_is(arg, "--request")) {
             request_path = nl_cli_value(argc, argv, &i, "--request");
         } else if (nl_cli_is(arg, "--request-text")) {
@@ -400,6 +461,10 @@ static int cmd_issue(int argc, char **argv, nl_cli *cli) {
         nl_cli_error("issue requires --request or --request-text");
         return 1;
     }
+    if (password_stdin && password != NULL) {
+        nl_cli_error("use only one of --password and --password-stdin");
+        return 1;
+    }
     if (perpetual && (expires_text != NULL || expires_at_text != NULL ||
                       expires_in_days != 0)) {
         nl_cli_error("--perpetual conflicts with an expiry option");
@@ -420,9 +485,17 @@ static int cmd_issue(int argc, char **argv, nl_cli *cli) {
         nl_cli_print_status("nl_init", st);
         return 2;
     }
+    if (password_stdin && !read_password_stdin(password_buf,
+                                               sizeof(password_buf))) {
+        return 1;
+    }
     st = nl_keypair_load(&keypair, keypair_path,
-                         password != NULL && password[0] != '\0' ? password
-                                                                 : NULL);
+                         password_stdin
+                             ? (password_buf[0] != '\0' ? password_buf : NULL)
+                             : (password != NULL && password[0] != '\0'
+                                    ? password
+                                    : NULL));
+    nl_secure_zero(password_buf, sizeof(password_buf));
     if (st != NL_OK) {
         nl_cli_print_status("load keypair", st);
         return 2;
@@ -551,6 +624,8 @@ static int cmd_issue(int argc, char **argv, nl_cli *cli) {
 static int cmd_crl(int argc, char **argv, nl_cli *cli) {
     const char *keypair_path = NULL;
     const char *password = NULL;
+    char password_buf[NL_CLI_PASSWORD_CAP] = {0};
+    int password_stdin = 0;
     const char *out_path = NULL;
     const char *issued_at_text = NULL;
     const char *expires_text = NULL;
@@ -575,6 +650,8 @@ static int cmd_crl(int argc, char **argv, nl_cli *cli) {
             keypair_path = nl_cli_value(argc, argv, &i, "--keypair");
         } else if (nl_cli_is(arg, "--password")) {
             password = nl_cli_value(argc, argv, &i, "--password");
+        } else if (strcmp(arg, "--password-stdin") == 0) {
+            password_stdin = 1;
         } else if (nl_cli_is(arg, "--license-id")) {
             if (id_count >= sizeof(ids) / sizeof(ids[0])) {
                 nl_cli_error("too many --license-id values");
@@ -604,6 +681,10 @@ static int cmd_crl(int argc, char **argv, nl_cli *cli) {
         nl_cli_error("crl requires at least one --license-id");
         return 1;
     }
+    if (password_stdin && password != NULL) {
+        nl_cli_error("use only one of --password and --password-stdin");
+        return 1;
+    }
     if (issued_at_text != NULL &&
         parse_when(issued_at_text, &issued_at) != NL_OK) {
         nl_cli_error("invalid --issued-at");
@@ -619,9 +700,17 @@ static int cmd_crl(int argc, char **argv, nl_cli *cli) {
         nl_cli_print_status("nl_init", st);
         return 2;
     }
+    if (password_stdin && !read_password_stdin(password_buf,
+                                               sizeof(password_buf))) {
+        return 1;
+    }
     st = nl_keypair_load(&keypair, keypair_path,
-                         password != NULL && password[0] != '\0' ? password
-                                                                 : NULL);
+                         password_stdin
+                             ? (password_buf[0] != '\0' ? password_buf : NULL)
+                             : (password != NULL && password[0] != '\0'
+                                    ? password
+                                    : NULL));
+    nl_secure_zero(password_buf, sizeof(password_buf));
     if (st != NL_OK) {
         nl_cli_print_status("load keypair", st);
         return 2;

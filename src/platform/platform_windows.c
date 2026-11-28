@@ -568,14 +568,22 @@ nl_status nl_platform_anchor_read(const char *app_name,
     *found = 0;
     *value = 0;
     if (!nl_win_anchor_key_open(app_name, &key, 0)) {
-        return NL_OK;
+        return NL_E_IO;
     }
-    if (RegGetValueA(key, NULL, record_name, RRF_RT_REG_BINARY, &type, raw,
-                     &size) != ERROR_SUCCESS || size != sizeof(raw)) {
+    {
+        LONG result = RegGetValueA(key, NULL, record_name,
+                                   RRF_RT_REG_BINARY, &type, raw, &size);
         RegCloseKey(key);
-        return NL_OK;
+        if (result == ERROR_FILE_NOT_FOUND) {
+            return NL_E_NOT_FOUND;
+        }
+        if (result != ERROR_SUCCESS) {
+            return NL_E_IO;
+        }
+        if (size != sizeof(raw)) {
+            return NL_E_MALFORMED;
+        }
     }
-    RegCloseKey(key);
     *value = nl_read_i64le(raw);
     *found = 1;
     return NL_OK;

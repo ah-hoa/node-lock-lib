@@ -32,6 +32,9 @@ set(CRL        "${WORKDIR}/revoked.crl")
 set(CRL_OTHER  "${WORKDIR}/other.crl")
 set(KEYENC     "${WORKDIR}/encrypted.key")
 set(PUBENC     "${WORKDIR}/encrypted.pub")
+set(KEYSTDIN   "${WORKDIR}/stdin-encrypted.key")
+set(PUBSTDIN   "${WORKDIR}/stdin-encrypted.pub")
+set(PWSTDIN    "${WORKDIR}/password.stdin")
 set(TAMPERED   "${WORKDIR}/tampered.txt")
 set(SALT       "000102030405060708090a0b0c0d0e0f")
 set(NOW_IN     "1735689600")   # 2025-01-01, inside the issued window
@@ -431,6 +434,31 @@ require_file("keygen encrypted" "${PUBENC}")
 if(EXISTS "${KEYENC}.pub")
     message(FATAL_ERROR "keygen encrypted: explicit --public still wrote .pub")
 endif()
+
+# Password input over stdin avoids exposing it in the child process arguments.
+file(WRITE "${PWSTDIN}" "stdin secret\n")
+execute_process(
+    COMMAND "${NODELOCK_ISSUE}" keygen
+            --keypair "${KEYSTDIN}" --public "${PUBSTDIN}"
+            --password-stdin
+    INPUT_FILE "${PWSTDIN}"
+    RESULT_VARIABLE rc
+    OUTPUT_VARIABLE out
+    ERROR_VARIABLE err)
+expect_ok("keygen password stdin")
+require_file("keygen password stdin" "${KEYSTDIN}")
+
+execute_process(
+    COMMAND "${NODELOCK_ISSUE}" issue
+            --keypair "${KEYSTDIN}" --password-stdin
+            --request "${REQ}" --license-id LIC-STDIN
+            --out "${WORKDIR}/license-stdin.txt"
+    INPUT_FILE "${PWSTDIN}"
+    RESULT_VARIABLE rc
+    OUTPUT_VARIABLE out
+    ERROR_VARIABLE err)
+expect_ok("issue password stdin")
+require_file("issue password stdin" "${WORKDIR}/license-stdin.txt")
 
 run_tool("${NODELOCK_ISSUE}" keygen
          --keypair "${WORKDIR}/default-pub.key"

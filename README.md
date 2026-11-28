@@ -189,7 +189,7 @@ Three subcommands: `keygen`, `issue`, and `crl`. All are vendor-side and need a
 private key file.
 
 ```sh
-nodelock-issue keygen --keypair <path> [--public <path>] [--kid <n>] [--password <text>]
+nodelock-issue keygen --keypair <path> [--public <path>] [--kid <n>] [--password <text> | --password-stdin]
 nodelock-issue issue  --keypair <path> (--request <path> | --request-text <text>) [options]
 nodelock-issue crl    --keypair <path> --license-id <id> [--license-id <id> ...] [options]
 ```
@@ -318,31 +318,42 @@ initialises lazily.
 ```cpp
 #include "nodelock/nodelock.hpp"
 
-#include <ctime>
+#include <cstring>
 
 using namespace nodelock;
 
 int main() {
     Key key = Key::from_text(read_file("vendor.pub"));
-    License lic = License::load_file("license.txt", {key},
-                                     300 /* skew */, 300 /* rollback */, 0);
+    nl_key raw_key{};
+    raw_key.kid = key.kid;
+    std::memcpy(raw_key.public_key, key.bytes.data(), key.bytes.size());
 
-    Machine machine;
-    LicenseInfo info;
-    nl_status st = lic.check(machine, static_cast<std::int64_t>(std::time(nullptr)),
-                             &info);
+    nl_verify_options opts{};
+    opts.struct_size = sizeof(opts);
+    opts.keys = &raw_key;
+    opts.key_count = 1;
+    opts.clock_skew_seconds = 300;
+    opts.clock_rollback_tolerance = 300;
+    opts.expected_product_id = "demo-app";
+    /* Set expected_key_hash to the build-time pin for production. */
+
+    nl_license_info info{};
+    nl_status st = nl_check("license.txt", &opts, 0, &info);
     if (st != NL_OK) {
         throw Error(st, "license check");
     }
-    if (!info.has_feature("pro")) {
+    if (!nl_feature_enabled(&info, "pro")) {
         return 1;
     }
     return 0;
 }
 ```
 
-`License`, `Machine`, and `Key` are RAII types; `License` and `Machine` are
-move-only and release their C resources on destruction.
+`nl_check()` is shown here because it collects the machine and applies clock
+rollback and CRL protections. The wrapper's `License::check()` is a lower-level
+check against a caller-supplied machine and time; it does not read or update the
+rollback store or enforce CRLs. `License`, `Machine`, and `Key` remain available
+as RAII helpers for integrations that manage those parts themselves.
 
 ## Fingerprint policy
 
@@ -664,7 +675,10 @@ The generated site is written to `build/docs/html/index.html`. Doxygen uses
 ## Security notes
 
 - Keep `vendor.key` offline and out of source control. Prefer an encrypted
-  keypair (`--password`).
+  keypair. When using the CLI, prefer `--password-stdin`; a literal
+  `--password <text>` can be visible in process listings, shell history, and
+  CI logs. Source stdin from a protected secret prompt or secret manager;
+  typing directly into a terminal with `--password-stdin` still echoes input.
 - Ship only `vendor.pub` and `nodelock` (never `nodelock_sign`).
 - Pin what you verify: record the output of `nodelock-inspect --pin-gen` at
   build time and pass it via `expected_key_hash`, and set

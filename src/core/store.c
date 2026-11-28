@@ -285,6 +285,13 @@ nl_status nl_store_clock_read_ex(nl_store *store, const char *license_id,
         return st;
     }
 
+    /* A readable primary record cannot make an unreadable anchor safe to
+     * ignore: the anchor may hold a newer high-water mark.  Treat only a
+     * confirmed missing anchor as an empty first-run state. */
+    if (anchor_st != NL_OK && anchor_st != NL_E_NOT_FOUND) {
+        return anchor_st;
+    }
+
     if (have_primary && have_anchor && anchor > primary) {
         /* The primary record is lower than the anchor: the store was
          * rolled back (writes go to the primary record first), so the

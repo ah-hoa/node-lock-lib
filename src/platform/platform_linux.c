@@ -596,7 +596,7 @@ nl_status nl_platform_anchor_read(const char *app_name,
     *found = 0;
     *value = 0;
     if (!nl_linux_anchor_path(app_name, path, sizeof(path))) {
-        return NL_OK;
+        return NL_E_BUFFER_TOO_SMALL;
     }
     st = nl_linux_anchor_slurp(path, &text, &len);
     if (st == NL_E_NOT_FOUND) {
@@ -617,8 +617,11 @@ nl_status nl_platform_anchor_read(const char *app_name,
         if (space != NULL && name_len == strlen(record_name) &&
             memcmp(line, record_name, name_len) == 0) {
             char *value_text = space + 1;
-            if (nl_parse_i64(value_text, value) == NL_OK) {
+            st = nl_parse_i64(value_text, value);
+            if (st == NL_OK && *value >= 0) {
                 *found = 1;
+            } else {
+                st = NL_E_MALFORMED;
             }
             break;
         }
@@ -626,7 +629,7 @@ nl_status nl_platform_anchor_read(const char *app_name,
     }
     nl_secure_zero(text, len + 1u);
     nl_free(text);
-    return NL_OK;
+    return st == NL_OK && !*found ? NL_E_NOT_FOUND : st;
 }
 
 nl_status nl_platform_anchor_write(const char *app_name,
