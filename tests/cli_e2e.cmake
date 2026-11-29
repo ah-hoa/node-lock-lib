@@ -35,6 +35,17 @@ set(PUBENC     "${WORKDIR}/encrypted.pub")
 set(KEYSTDIN   "${WORKDIR}/stdin-encrypted.key")
 set(PUBSTDIN   "${WORKDIR}/stdin-encrypted.pub")
 set(PWSTDIN    "${WORKDIR}/password.stdin")
+set(PWEMPTY    "${WORKDIR}/password-empty.stdin")
+set(PWLONG     "${WORKDIR}/password-long.stdin")
+set(PWBOUND    "${WORKDIR}/password-boundary.stdin")
+set(KEYBOUND   "${WORKDIR}/boundary-encrypted.key")
+set(PUBBOUND   "${WORKDIR}/boundary-encrypted.pub")
+set(PWCRLF     "${WORKDIR}/password-crlf.stdin")
+set(PWNONL     "${WORKDIR}/password-no-newline.stdin")
+set(PWCRONLY   "${WORKDIR}/password-cr-only.stdin")
+set(PWRONG     "${WORKDIR}/password-wrong.stdin")
+set(KEYEDGE    "${WORKDIR}/edge-encrypted.key")
+set(PUBEDGE    "${WORKDIR}/edge-encrypted.pub")
 set(TAMPERED   "${WORKDIR}/tampered.txt")
 set(SALT       "000102030405060708090a0b0c0d0e0f")
 set(NOW_IN     "1735689600")   # 2025-01-01, inside the issued window
@@ -459,6 +470,201 @@ execute_process(
     ERROR_VARIABLE err)
 expect_ok("issue password stdin")
 require_file("issue password stdin" "${WORKDIR}/license-stdin.txt")
+
+# --- password stdin error and edge cases -----------------------------------
+file(REMOVE "${KEYEDGE}" "${PUBEDGE}")
+file(WRITE "${PWEMPTY}" "")
+string(REPEAT "a" 4096 _long_password)
+file(WRITE "${PWLONG}" "${_long_password}\n")
+string(REPEAT "b" 4095 _bound_password)
+file(WRITE "${PWBOUND}" "${_bound_password}\n")
+file(WRITE "${PWCRLF}" "edge secret\r\n")
+file(WRITE "${PWNONL}" "edge secret")
+file(WRITE "${PWCRONLY}" "\r\n")
+file(WRITE "${PWRONG}" "not the password\n")
+
+# Empty stdin is rejected before any key material is written.
+execute_process(
+    COMMAND "${NODELOCK_ISSUE}" keygen
+            --keypair "${KEYEDGE}" --password-stdin
+    INPUT_FILE "${PWEMPTY}"
+    RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err)
+expect_fail("keygen empty stdin password")
+expect_stderr("keygen empty stdin password" "must not be empty")
+if(EXISTS "${KEYEDGE}")
+    message(FATAL_ERROR "keygen empty stdin password: wrote a key file")
+endif()
+
+# A CR-only line is empty once the trailing CR is stripped.
+execute_process(
+    COMMAND "${NODELOCK_ISSUE}" keygen
+            --keypair "${KEYEDGE}" --password-stdin
+    INPUT_FILE "${PWCRONLY}"
+    RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err)
+expect_fail("keygen CR-only stdin password")
+expect_stderr("keygen CR-only stdin password" "must not be empty")
+if(EXISTS "${KEYEDGE}")
+    message(FATAL_ERROR "keygen CR-only stdin password: wrote a key file")
+endif()
+
+# Input longer than the 4095-byte limit is rejected, never truncated.
+execute_process(
+    COMMAND "${NODELOCK_ISSUE}" keygen
+            --keypair "${KEYEDGE}" --password-stdin
+    INPUT_FILE "${PWLONG}"
+    RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err)
+expect_fail("keygen long stdin password")
+expect_stderr("keygen long stdin password" "maximum 4095 bytes")
+if(EXISTS "${KEYEDGE}")
+    message(FATAL_ERROR "keygen long stdin password: wrote a key file")
+endif()
+
+# The 4095-byte limit is inclusive: a password of exactly that length works.
+execute_process(
+    COMMAND "${NODELOCK_ISSUE}" keygen
+            --keypair "${KEYBOUND}" --public "${PUBBOUND}" --password-stdin
+    INPUT_FILE "${PWBOUND}"
+    RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err)
+expect_ok("keygen boundary stdin password")
+require_file("keygen boundary stdin password" "${KEYBOUND}")
+
+execute_process(
+    COMMAND "${NODELOCK_ISSUE}" issue
+            --keypair "${KEYBOUND}" --password-stdin
+            --request "${REQ}" --license-id LIC-BOUND
+            --out "${WORKDIR}/license-bound.txt"
+    INPUT_FILE "${PWBOUND}"
+    RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err)
+expect_ok("issue boundary stdin password")
+require_file("issue boundary stdin password" "${WORKDIR}/license-bound.txt")
+
+# --password and --password-stdin are mutually exclusive for every command.
+execute_process(
+    COMMAND "${NODELOCK_ISSUE}" keygen
+            --keypair "${KEYEDGE}" --password "explicit" --password-stdin
+    INPUT_FILE "${PWSTDIN}"
+    RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err)
+expect_fail("keygen conflicting password options")
+expect_stderr("keygen conflicting password options" "only one of")
+
+execute_process(
+    COMMAND "${NODELOCK_ISSUE}" issue
+            --keypair "${KEYSTDIN}" --password "explicit" --password-stdin
+            --request "${REQ}" --license-id LIC-CONFLICT
+            --out "${WORKDIR}/license-conflict.txt"
+    INPUT_FILE "${PWSTDIN}"
+    RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err)
+expect_fail("issue conflicting password options")
+expect_stderr("issue conflicting password options" "only one of")
+
+execute_process(
+    COMMAND "${NODELOCK_ISSUE}" crl
+            --keypair "${KEYSTDIN}" --password "explicit" --password-stdin
+            --license-id LIC-CONFLICT
+            --out "${WORKDIR}/crl-conflict.crl"
+    INPUT_FILE "${PWSTDIN}"
+    RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err)
+expect_fail("crl conflicting password options")
+expect_stderr("crl conflicting password options" "only one of")
+
+# Empty and over-long stdin fail for issue and crl as well.
+execute_process(
+    COMMAND "${NODELOCK_ISSUE}" issue
+            --keypair "${KEYSTDIN}" --password-stdin
+            --request "${REQ}" --license-id LIC-EMPTY
+            --out "${WORKDIR}/license-empty.txt"
+    INPUT_FILE "${PWEMPTY}"
+    RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err)
+expect_fail("issue empty stdin password")
+expect_stderr("issue empty stdin password" "must not be empty")
+
+execute_process(
+    COMMAND "${NODELOCK_ISSUE}" crl
+            --keypair "${KEYSTDIN}" --password-stdin
+            --license-id LIC-EMPTY --out "${WORKDIR}/crl-empty.crl"
+    INPUT_FILE "${PWEMPTY}"
+    RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err)
+expect_fail("crl empty stdin password")
+expect_stderr("crl empty stdin password" "must not be empty")
+
+execute_process(
+    COMMAND "${NODELOCK_ISSUE}" issue
+            --keypair "${KEYSTDIN}" --password-stdin
+            --request "${REQ}" --license-id LIC-LONG
+            --out "${WORKDIR}/license-long.txt"
+    INPUT_FILE "${PWLONG}"
+    RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err)
+expect_fail("issue long stdin password")
+expect_stderr("issue long stdin password" "maximum 4095 bytes")
+
+execute_process(
+    COMMAND "${NODELOCK_ISSUE}" crl
+            --keypair "${KEYSTDIN}" --password-stdin
+            --license-id LIC-LONG --out "${WORKDIR}/crl-long.crl"
+    INPUT_FILE "${PWLONG}"
+    RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err)
+expect_fail("crl long stdin password")
+expect_stderr("crl long stdin password" "maximum 4095 bytes")
+
+# A wrong password read from stdin reaches the key loader and fails there.
+execute_process(
+    COMMAND "${NODELOCK_ISSUE}" issue
+            --keypair "${KEYSTDIN}" --password-stdin
+            --request "${REQ}" --license-id LIC-WRONG
+            --out "${WORKDIR}/license-wrong-stdin.txt"
+    INPUT_FILE "${PWRONG}"
+    RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err)
+expect_fail("issue wrong stdin password")
+expect_stderr("issue wrong stdin password" "load keypair")
+
+execute_process(
+    COMMAND "${NODELOCK_ISSUE}" crl
+            --keypair "${KEYSTDIN}" --password-stdin
+            --license-id LIC-WRONG --out "${WORKDIR}/crl-wrong-stdin.crl"
+    INPUT_FILE "${PWRONG}"
+    RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err)
+expect_fail("crl wrong stdin password")
+expect_stderr("crl wrong stdin password" "load keypair")
+
+# CRLF input is accepted and the trailing CR is stripped: the key created
+# from the CRLF file also opens with the same password without a newline.
+execute_process(
+    COMMAND "${NODELOCK_ISSUE}" keygen
+            --keypair "${KEYEDGE}" --public "${PUBEDGE}" --password-stdin
+    INPUT_FILE "${PWCRLF}"
+    RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err)
+expect_ok("keygen CRLF stdin password")
+require_file("keygen CRLF stdin password" "${KEYEDGE}")
+
+execute_process(
+    COMMAND "${NODELOCK_ISSUE}" issue
+            --keypair "${KEYEDGE}" --password-stdin
+            --request "${REQ}" --license-id LIC-CRLF
+            --out "${WORKDIR}/license-crlf.txt"
+    INPUT_FILE "${PWNONL}"
+    RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err)
+expect_ok("issue EOF-terminated stdin password")
+require_file("issue EOF-terminated stdin password"
+             "${WORKDIR}/license-crlf.txt")
+
+execute_process(
+    COMMAND "${NODELOCK_ISSUE}" crl
+            --keypair "${KEYEDGE}" --password-stdin
+            --license-id LIC-CRLF --out "${WORKDIR}/crl-crlf.crl"
+    INPUT_FILE "${PWCRLF}"
+    RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err)
+expect_ok("crl CRLF stdin password")
+require_file("crl CRLF stdin password" "${WORKDIR}/crl-crlf.crl")
+
+# EOF without a trailing newline is a valid password line for keygen too.
+execute_process(
+    COMMAND "${NODELOCK_ISSUE}" keygen
+            --keypair "${WORKDIR}/nonl.key" --public "${WORKDIR}/nonl.pub"
+            --password-stdin
+    INPUT_FILE "${PWNONL}"
+    RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err)
+expect_ok("keygen EOF-terminated stdin password")
+require_file("keygen EOF-terminated stdin password" "${WORKDIR}/nonl.key")
 
 run_tool("${NODELOCK_ISSUE}" keygen
          --keypair "${WORKDIR}/default-pub.key"
