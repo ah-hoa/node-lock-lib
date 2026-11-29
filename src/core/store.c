@@ -453,10 +453,15 @@ nl_status nl_store_crl_pin_read(nl_store *store, int64_t *issued_at,
         nl_free(file);
     }
 
-    /* Anchor: a lower bound survives even if the store directory is wiped. */
-    if (nl_platform_anchor_read(store->app_name, "_crl", &anchor,
-                                &have_anchor) != NL_OK ||
-        (have_anchor && anchor <= 0)) {
+    /* Anchor: a lower bound survives even if the store directory is wiped.
+     * A confirmed miss is fine, but an unreadable or malformed anchor must
+     * fail closed: otherwise corrupting it could silently drop the CRL pin. */
+    st = nl_platform_anchor_read(store->app_name, "_crl", &anchor,
+                                 &have_anchor);
+    if (st != NL_OK && st != NL_E_NOT_FOUND) {
+        return st;
+    }
+    if (have_anchor && anchor <= 0) {
         have_anchor = 0;
     }
 

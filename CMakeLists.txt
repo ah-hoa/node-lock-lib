@@ -277,6 +277,13 @@ if(NODELOCK_BUILD_TESTS)
     nl_apply_coverage(nodelock-tests)
     add_test(NAME unit COMMAND nodelock-tests)
 
+    # Compile and run the header-only C++ wrapper so CI catches header or API
+    # regressions that the C-only test binary cannot see.
+    add_executable(nodelock-cpp-tests tests/test_cpp_wrapper.cpp)
+    target_link_libraries(nodelock-cpp-tests PRIVATE nodelock)
+    nl_apply_coverage(nodelock-cpp-tests)
+    add_test(NAME cpp_wrapper COMMAND nodelock-cpp-tests)
+
     if(NODELOCK_BUILD_TOOLS)
         add_test(NAME cli_e2e
             COMMAND ${CMAKE_COMMAND}

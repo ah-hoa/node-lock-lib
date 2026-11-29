@@ -45,8 +45,12 @@ nl_status nl_platform_unprotect(const char *app_name,
  *          one "<record> <value>" line per record. */
 nl_status nl_platform_anchor_write(const char *app_name,
                                    const char *record_name, int64_t value);
-/* Returns NL_OK when a value exists (found=1). found=0 with NL_OK means the
- * record does not exist (the anchor is populated on first write only). */
+/* Returns NL_OK with found=1 when a value exists.  A record that does not
+ * exist returns NL_OK with found=0 (the anchor is populated on first write
+ * only).  A record that exists but cannot be decoded returns NL_E_MALFORMED,
+ * and an I/O or path-construction failure returns NL_E_IO or
+ * NL_E_BUFFER_TOO_SMALL.  Callers must treat only NL_OK as a valid read;
+ * found is meaningful only when NL_OK is returned. */
 nl_status nl_platform_anchor_read(const char *app_name,
                                   const char *record_name, int64_t *value,
                                   int *found);

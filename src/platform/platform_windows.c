@@ -567,10 +567,15 @@ nl_status nl_platform_anchor_read(const char *app_name,
     }
     *found = 0;
     *value = 0;
-    /* Invalid application names have no anchor and preserve the platform
-     * API's normal missing-record result. */
-    if (!nl_is_valid_app_name(app_name)) {
-        return NL_OK;
+    /* Empty or over-long names cannot form a registry key; keep the
+     * platform API's missing-record convention for these direct low-level
+     * calls.  Other characters (notably backslashes) are sanitized by
+     * nl_win_anchor_key_open(), so reads match the write path. */
+    {
+        size_t name_len = strlen(app_name);
+        if (name_len == 0u || name_len >= 64u) {
+            return NL_OK;
+        }
     }
     if (!nl_win_anchor_key_open(app_name, &key, 0)) {
         return NL_E_IO;

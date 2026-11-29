@@ -407,6 +407,12 @@ void test_platform_anchor(void) {
     CHECK_STATUS(nl_platform_anchor_read(app, "rec-c", &value, &found), NL_OK);
     CHECK_INT(found, 0);
 
+    /* A negative value is malformed, not a usable high-water mark. */
+    CHECK_STATUS(nl_platform_anchor_write(app, "rec-neg", -1), NL_OK);
+    CHECK_STATUS(nl_platform_anchor_read(app, "rec-neg", &value, &found),
+                 NL_E_MALFORMED);
+    CHECK_INT(found, 0);
+
     nl_test_anchor_clear(app);
     CHECK_STATUS(nl_platform_anchor_read(app, "rec-a", &value, &found), NL_OK);
     CHECK_INT(found, 0);
@@ -548,14 +554,15 @@ void test_platform_anchor(void) {
                      NL_OK);
         CHECK_INT(found, 0);
 
-        /* HOME empty or unset: there is no base at all. */
+        /* HOME empty or unset: there is no base, so the read fails closed
+         * instead of pretending the anchor is missing. */
         setenv("HOME", "", 1);
         CHECK_STATUS(nl_platform_anchor_read(env_app, "rec", &value, &found),
-                     NL_OK);
+                     NL_E_BUFFER_TOO_SMALL);
         CHECK_INT(found, 0);
         unsetenv("HOME");
         CHECK_STATUS(nl_platform_anchor_read(env_app, "rec", &value, &found),
-                     NL_OK);
+                     NL_E_BUFFER_TOO_SMALL);
         CHECK_INT(found, 0);
 
         /* A base longer than the root buffer makes the path helper fail. */
@@ -564,7 +571,7 @@ void test_platform_anchor(void) {
         setenv("HOME", "/tmp", 1);
         setenv("XDG_CONFIG_HOME", big_base, 1);
         CHECK_STATUS(nl_platform_anchor_read(env_app, "rec", &value, &found),
-                     NL_OK);
+                     NL_E_BUFFER_TOO_SMALL);
         CHECK_INT(found, 0);
         CHECK_STATUS(nl_platform_anchor_write(env_app, "rec", 1),
                      NL_E_BUFFER_TOO_SMALL);

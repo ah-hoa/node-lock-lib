@@ -908,7 +908,7 @@ void test_mcdc_r3_long_paths(void) {
         int64_t value = 0;
         int found = 0;
         CHECK_STATUS(nl_platform_anchor_read(app60, "rec", &value, &found),
-                     NL_OK);
+                     NL_E_BUFFER_TOO_SMALL);
         CHECK_INT(found, 0);
         CHECK_STATUS(nl_platform_anchor_write(app60, "rec", 1),
                      NL_E_BUFFER_TOO_SMALL);
@@ -1173,17 +1173,18 @@ void test_mcdc_r3_store_records(void) {
     nl_test_remove(crl_path);
 
     /* --- anchor guard legs ----------------------------------------- */
-    /* (1) The anchor read itself fails: no pin can be established. */
+    /* (1) The anchor read itself fails: the pin check fails closed. */
     CHECK_INT(nl_fi_add_file_error(anchor, NL_E_MALFORMED), 0);
     st = nl_store_crl_pin_read(store, &pin, &found);
-    CHECK_STATUS(st, NL_E_NOT_FOUND);
+    CHECK_STATUS(st, NL_E_MALFORMED);
     CHECK_INT(found, 0);
     nl_fi_clear_files();
 
-    /* (2) A readable anchor with a non-positive value is ignored. */
+    /* (2) A negative anchor value is malformed and fails closed. */
     CHECK_INT(nl_fi_add_file(anchor, "_crl -5\n", 8), 0);
     st = nl_store_crl_pin_read(store, &pin, &found);
-    CHECK_STATUS(st, NL_E_NOT_FOUND);
+    CHECK_STATUS(st, NL_E_MALFORMED);
+    CHECK_INT(found, 0);
     nl_fi_clear_files();
 
     /* (3) A good anchor is accepted; persist it for the following legs. */
