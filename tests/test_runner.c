@@ -112,6 +112,7 @@ static const test_case tests[] = {
     {"keypair_encrypted", test_keypair_encrypted},
     {"keypair_errors", test_keypair_errors},
     {"issue_terms_errors", test_issue_terms_errors},
+    {"password_read_line", test_password_read_line},
     {"store_license", test_store_license},
     {"store_clock", test_store_clock},
     {"store_errors", test_store_errors},

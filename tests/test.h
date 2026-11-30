@@ -145,6 +145,7 @@ void test_keypair_roundtrip(void);
 void test_keypair_encrypted(void);
 void test_keypair_errors(void);
 void test_issue_terms_errors(void);
+void test_password_read_line(void);
 
 void test_store_license(void);
 void test_store_clock(void);

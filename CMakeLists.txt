@@ -214,7 +214,8 @@ if(NODELOCK_BUILD_TOOLS)
 
     add_executable(nodelock-issue
         src/tools/nodelock-issue.c
-        src/tools/cli.c)
+        src/tools/cli.c
+        src/tools/password.c)
     target_link_libraries(nodelock-issue PRIVATE nodelock_sign nodelock)
     target_include_directories(nodelock-issue PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -252,6 +253,7 @@ if(NODELOCK_BUILD_TESTS)
     add_executable(nodelock-tests
         tests/test_runner.c
         tests/test_util.c
+        tests/test_password.c
         tests/test_key.c
         tests/test_node.c
         tests/test_license.c
@@ -265,7 +267,8 @@ if(NODELOCK_BUILD_TESTS)
         tests/test_mcdc_more.c
         tests/test_mcdc_round3.c
         tests/test_tpm.c
-        tests/test_fault.c)
+        tests/test_fault.c
+        src/tools/password.c)
     target_link_libraries(nodelock-tests PRIVATE nodelock_sign nodelock)
     if(TSS2_FOUND)
         # test_tpm.c needs to know whether the real Linux backend exists.

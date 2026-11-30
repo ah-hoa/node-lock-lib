@@ -8,6 +8,7 @@
 #include "nodelock/nodelock_sign.h"
 #include "core/nodelock_internal.h"
 #include "tools/cli.h"
+#include "tools/password.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -18,35 +19,21 @@
 /* Read one secret line without placing the password in argv.  The caller
  * wipes the buffer as soon as the key operation has consumed it. */
 static int read_password_stdin(char *out, size_t cap) {
-    size_t len = 0;
-    int ch;
-    int too_long = 0;
-
-    if (out == NULL || cap < 2u) {
+    switch (nl_password_read_line(stdin, out, cap)) {
+    case NL_PASSWORD_OK:
+        return 1;
+    case NL_PASSWORD_EMPTY:
+        nl_cli_error("password from stdin must not be empty");
         return 0;
-    }
-    while ((ch = fgetc(stdin)) != EOF && ch != '\n') {
-        if (len + 1u < cap) {
-            out[len++] = (char)ch;
-        } else {
-            too_long = 1;
-        }
-    }
-    if (ferror(stdin) || too_long) {
-        nl_secure_zero(out, cap);
+    case NL_PASSWORD_TOO_LONG:
+    case NL_PASSWORD_IO_ERROR:
         nl_cli_error("could not read password from stdin (maximum %u bytes)",
                      (unsigned)(cap - 1u));
         return 0;
-    }
-    if (len > 0 && out[len - 1u] == '\r') {
-        --len;
-    }
-    if (len == 0) {
-        nl_cli_error("password from stdin must not be empty");
+    case NL_PASSWORD_INVALID_ARGUMENT:
+    default:
         return 0;
     }
-    out[len] = '\0';
-    return 1;
 }
 
 typedef struct feature_list {
