@@ -594,7 +594,7 @@ void test_license_crl(void) {
                                        &opts, &info),
                  NL_OK);
 
-    /* An expired CRL is treated as stale and ignored. */
+    /* An expired CRL fails closed instead of silently disabling revocation. */
     CHECK_STATUS(nl_crl_issue(&f.keypair, revoked_ids, 2, 1700000000,
                               1700003600, crl_text, sizeof(crl_text), &len),
                  NL_OK);
@@ -606,7 +606,7 @@ void test_license_crl(void) {
                  NL_OK);
     CHECK_STATUS(nl_license_check_text(license_text, &f.machine, 1700003601,
                                        &opts, &info),
-                 NL_OK);
+                 NL_E_CRL_EXPIRED);
 
     /* A malformed CRL is surfaced as an error rather than ignored. */
     opts.crl_data = (const uint8_t *)"NLCRL1.bad";
@@ -969,8 +969,13 @@ void test_license_opts(void) {
     CHECK_STATUS(nl_license_parse(f.text, f.text_len, &opts, &license),
                  NL_E_INVALID_ARGUMENT);
 
-    /* Every known flag is accepted, including the deprecated one. */
-    make_opts(&opts, &f.key, NL_VERIFY_FLAGS_KNOWN);
+    /* Every non-conflicting known flag is accepted, including the deprecated
+     * one.  REQUIRE_KEY_PIN is covered separately: it needs a pin and cannot
+     * be combined with NO_SIGNATURE. */
+    make_opts(&opts, &f.key,
+              NL_VERIFY_FLAGS_KNOWN &
+                  ~(NL_VERIFY_FLAG_NO_SIGNATURE |
+                    NL_VERIFY_FLAG_REQUIRE_KEY_PIN));
     CHECK_STATUS(nl_license_parse(f.text, f.text_len, &opts, &license), NL_OK);
     CHECK(license != NULL);
     nl_license_free(license);

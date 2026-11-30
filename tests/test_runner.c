@@ -102,6 +102,7 @@ static const test_case tests[] = {
     {"security_caller_time", test_security_caller_time},
     {"security_crl_omission", test_security_crl_omission},
     {"security_unpinned_key", test_security_unpinned_key},
+    {"security_forged_key", test_security_forged_key},
     {"security_debug_flags", test_security_debug_flags},
     {"security_clock_reset_limitation", test_security_clock_reset_limitation},
     {"crl_roundtrip", test_crl_roundtrip},

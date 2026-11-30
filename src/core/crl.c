@@ -278,9 +278,12 @@ nl_status nl_crl_is_revoked(const nl_crl *crl, const char *license_id,
         return NL_E_INVALID_ARGUMENT;
     }
     *revoked = 0;
-    /* An expired CRL is stale: ignore it rather than enforcing stale data. */
+    /* An expired CRL cannot be trusted to reflect current revocations.
+     * Failing open here would let a revoked license keep working simply by
+     * waiting for the list to expire, so report it and let the caller decide
+     * (nl_check() treats it as a hard failure). */
     if (crl->expires_at != 0 && now_unix > crl->expires_at) {
-        return NL_OK;
+        return NL_E_CRL_EXPIRED;
     }
     for (i = 0; i < crl->license_id_count; ++i) {
         if (strcmp(crl->license_ids[i], license_id) == 0) {

@@ -559,6 +559,14 @@ static int cmd_issue(int argc, char **argv, nl_cli *cli) {
     terms.required_parts = required;
     terms.strong_required = strong_required;
 
+    /* "any" matches when a single component matches, and the weak cpu_id is
+     * easy to clone. Require an explicit acknowledgement from the operator. */
+    if (policy == NL_FP_POLICY_ANY && !strong_required && !cli->quiet) {
+        fprintf(stderr,
+                "warning: --policy any without --strong-required accepts a "
+                "license on one weak component\n");
+    }
+
     if (cli->verbose && !cli->quiet) {
         nl_issue_terms show = terms;
         show.product_id = terms.product_id == NULL ? "(none)" : terms.product_id;

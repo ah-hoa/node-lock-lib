@@ -351,6 +351,11 @@ expect_stdout("inspect text" "required:      2")
 run_tool("${NODELOCK_INSPECT}" --key "${PUB_TEXT}" "${LIC}")
 expect_ok("inspect inline key")
 
+# --require-pin fails closed when no fingerprint is embedded.
+run_tool("${NODELOCK_INSPECT}" --key "${PUB}" --require-pin "${LIC}")
+expect_fail("inspect require pin without pin")
+expect_stderr("inspect require pin without pin" "does not match the pinned key")
+
 # Verbose adds the hardware parts and salt.
 run_tool("${NODELOCK_INSPECT}" -v --key "${PUB}" "${LIC}")
 expect_ok("inspect verbose")

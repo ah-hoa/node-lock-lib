@@ -40,6 +40,7 @@ const char *nl_status_string(nl_status status) {
     case NL_E_KEY_MISMATCH: return "signing key does not match the pinned key";
     case NL_E_CRL_ROLLBACK: return "older CRL than the recorded one";
     case NL_E_CRL_REQUIRED: return "a CRL is required by the stored pin";
+    case NL_E_CRL_EXPIRED: return "the CRL has expired";
     default: return "unknown error";
     }
 }

@@ -427,9 +427,93 @@ void test_security_unpinned_key(void) {
     CHECK_STATUS(nl_check_at(text, &opts, 1700000010, &info),
                  NL_E_KEY_MISMATCH);
 
+    /* Production mode: refuse to verify at all unless a pin is configured,
+     * so forgetting expected_key_hash cannot silently trust a swapped key. */
+    sec_make_opts(&opts, &rogue_key, NL_VERIFY_FLAG_REQUIRE_KEY_PIN);
+    memset(&info, 0, sizeof(info));
+    CHECK_STATUS(nl_check_at(text, &opts, 1700000010, &info),
+                 NL_E_KEY_MISMATCH);
+    opts.expected_key_hash = trusted_hash;
+    memset(&info, 0, sizeof(info));
+    CHECK_STATUS(nl_check_at(text, &opts, 1700000010, &info),
+                 NL_E_KEY_MISMATCH);
+
     sec_reset_store("nl-sec-key");
     nl_keypair_free(&trusted);
     nl_keypair_free(&rogue);
+}
+
+/* ------------------------------------------------------------------ */
+/* Real issue: a small-order public key (the identity point) makes    */
+/* signatures forgeable without the private key.  Monocypher accepted */
+/* such keys; the parser and verifier now reject them.                */
+/* ------------------------------------------------------------------ */
+void test_security_forged_key(void) {
+    nl_keypair keypair;
+    nl_key key;
+    nl_machine machine;
+    nl_verify_options opts;
+    nl_license *license = NULL;
+    char text[NL_MAX_TEXT_BYTES];
+    char forged[NL_MAX_TEXT_BYTES];
+    char sig_b64[256];
+    size_t text_len = 0;
+    size_t sig_b64_len = 0;
+    const char *second_dot;
+    uint8_t signature[NL_SIGNATURE_BYTES];
+    size_t i;
+
+    sec_env();
+    sec_reset_store("nl-sec-forge");
+    CHECK_STATUS(nl_keypair_generate(&keypair, 309), NL_OK);
+    CHECK_STATUS(nl_keypair_public(&keypair, &key), NL_OK);
+    CHECK_STATUS(nl_machine_collect(&machine, 0), NL_OK);
+    CHECK_STATUS(sec_issue(&keypair, &machine, "nl-sec-forge", "SEC-FORGE-1",
+                           1700000000, text, sizeof(text), &text_len),
+                 NL_OK);
+
+    /* R = the Ed25519 base point, S = 1.  With A = identity every message
+     * passes the verification equation [S]B = R + [h]A. */
+    memset(signature, 0, sizeof(signature));
+    signature[0] = 0x58u;
+    for (i = 1; i < 32u; ++i) {
+        signature[i] = 0x66u;
+    }
+    signature[32] = 0x01u;
+
+    second_dot = strrchr(text, '.');
+    CHECK(second_dot != NULL);
+    CHECK_STATUS(nl_b64url_encode(signature, sizeof(signature), sig_b64,
+                                  sizeof(sig_b64), &sig_b64_len),
+                 NL_OK);
+    memcpy(forged, text, (size_t)(second_dot - text));
+    forged[second_dot - text] = '.';
+    memcpy(forged + (second_dot - text) + 1, sig_b64, sig_b64_len);
+    forged[(second_dot - text) + 1 + sig_b64_len] = '\0';
+
+    /* The forged public key itself is rejected before any signature check. */
+    {
+        nl_key identity;
+        memset(&identity, 0, sizeof(identity));
+        identity.kid = key.kid;
+        identity.public_key[0] = 0x01u;
+        memset(&opts, 0, sizeof(opts));
+        opts.struct_size = sizeof(opts);
+        opts.keys = &identity;
+        opts.key_count = 1;
+        CHECK_STATUS(nl_license_parse(forged, strlen(forged), &opts,
+                                      &license),
+                     NL_E_BAD_SIGNATURE);
+        CHECK(license == NULL);
+
+        /* Defense in depth: even a caller that builds nl_key by hand cannot
+         * make the verifier accept the identity key. */
+        CHECK_INT(nl_crypto_verify(signature, "x", 1, identity.public_key),
+                  -1);
+    }
+
+    sec_reset_store("nl-sec-forge");
+    nl_keypair_free(&keypair);
 }
 
 /* ------------------------------------------------------------------ */

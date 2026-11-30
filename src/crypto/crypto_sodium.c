@@ -58,9 +58,21 @@ int nl_crypto_sign(uint8_t signature[NL_CRYPTO_SIGNATURE_BYTES],
                : -1;
 }
 
+int nl_crypto_public_key_ok(
+    const uint8_t public_key[NL_CRYPTO_PUBLIC_KEY_BYTES]) {
+    if (public_key == NULL) {
+        return -1;
+    }
+    /* libsodium rejects non-canonical and small-order points here. */
+    return crypto_core_ed25519_is_valid_point(public_key) == 1 ? 0 : -1;
+}
+
 int nl_crypto_verify(const uint8_t signature[NL_CRYPTO_SIGNATURE_BYTES],
                      const void *message, size_t message_len,
                      const uint8_t public_key[NL_CRYPTO_PUBLIC_KEY_BYTES]) {
+    if (nl_crypto_public_key_ok(public_key) != 0) {
+        return -1;
+    }
     return crypto_sign_verify_detached(signature,
                                        (const unsigned char *)message,
                                        message_len,

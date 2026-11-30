@@ -119,7 +119,8 @@ void test_crl_roundtrip(void) {
     CHECK_STATUS(nl_crl_parse(text, len, &opts, &crl), NL_OK);
     CHECK_STATUS(nl_crl_is_revoked(crl, "lic-1", 1700003600, &revoked), NL_OK);
     CHECK_INT(revoked, 1);
-    CHECK_STATUS(nl_crl_is_revoked(crl, "lic-1", 1700003601, &revoked), NL_OK);
+    CHECK_STATUS(nl_crl_is_revoked(crl, "lic-1", 1700003601, &revoked),
+                 NL_E_CRL_EXPIRED);
     CHECK_INT(revoked, 0);
     nl_crl_free(crl);
     crl = NULL;

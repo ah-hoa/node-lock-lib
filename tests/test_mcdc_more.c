@@ -1096,10 +1096,10 @@ void test_mcdc_crl_more(void) {
         CHECK_STATUS(nl_crl_is_revoked(parsed, "other", 1700000001, &revoked),
                      NL_OK);
         CHECK_INT(revoked, 0);
-        /* Past the CRL expiry the list is ignored even for a listed id. */
+        /* Past the CRL expiry the list cannot be trusted: fail closed. */
         CHECK_STATUS(nl_crl_is_revoked(parsed, "revoked-1", 1800000001,
                                        &revoked),
-                     NL_OK);
+                     NL_E_CRL_EXPIRED);
         CHECK_INT(revoked, 0);
         nl_crl_free(parsed);
         parsed = NULL;

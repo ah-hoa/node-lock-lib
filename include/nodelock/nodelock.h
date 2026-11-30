@@ -87,7 +87,8 @@ typedef enum nl_status {
     NL_E_PRODUCT_MISMATCH = 20,   /**< License product id differs from @c expected_product_id. */
     NL_E_KEY_MISMATCH = 21,       /**< Signing key differs from the pinned key hash. */
     NL_E_CRL_ROLLBACK = 22,       /**< CRL is older than a previously seen CRL. */
-    NL_E_CRL_REQUIRED = 23        /**< A CRL was accepted before, but none was supplied now. */
+    NL_E_CRL_REQUIRED = 23,       /**< A CRL was accepted before, but none was supplied now. */
+    NL_E_CRL_EXPIRED = 24         /**< The supplied CRL has expired and cannot be trusted. */
 } nl_status;
 
 /**
@@ -175,6 +176,10 @@ typedef struct nl_license_info {
 /** @brief Deprecated. Strict clock handling is now the default and this
  *  flag is accepted (and ignored) for source compatibility. */
 #define NL_VERIFY_FLAG_STRICT_CLOCK 0x0008u
+/** @brief Refuse verification unless @c expected_key_hash pins the key.
+ *  Set this in production so replacing the configured public key file with
+ *  an attacker key fails with NL_E_KEY_MISMATCH instead of being trusted. */
+#define NL_VERIFY_FLAG_REQUIRE_KEY_PIN 0x0010u
 
 /**
  * @brief Options shared by license and CRL verification.

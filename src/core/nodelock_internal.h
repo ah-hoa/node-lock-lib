@@ -205,7 +205,8 @@ nl_status nl_find_key(const nl_verify_options *opts, uint16_t kid,
  * outside this mask are rejected by nl_opts_check(). */
 #define NL_VERIFY_FLAGS_KNOWN                                                \
     (NL_VERIFY_FLAG_NO_SIGNATURE | NL_VERIFY_FLAG_IGNORE_CLOCK_ROLLBACK |    \
-     NL_VERIFY_FLAG_ALLOW_VM_CHANGE | NL_VERIFY_FLAG_STRICT_CLOCK)
+     NL_VERIFY_FLAG_ALLOW_VM_CHANGE | NL_VERIFY_FLAG_STRICT_CLOCK |          \
+     NL_VERIFY_FLAG_REQUIRE_KEY_PIN)
 
 nl_status nl_opts_check(const nl_verify_options *opts);
 /* When opts->expected_key_hash is set, requires @p key to match it. */

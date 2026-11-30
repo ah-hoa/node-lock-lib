@@ -37,6 +37,12 @@ nl_status nl_opts_check(const nl_verify_options *opts) {
     if ((opts->flags & ~NL_VERIFY_FLAGS_KNOWN) != 0u) {
         return NL_E_INVALID_ARGUMENT;
     }
+    /* Requiring a pinned key while skipping signature verification would
+     * bypass the pin check entirely. */
+    if ((opts->flags & NL_VERIFY_FLAG_REQUIRE_KEY_PIN) != 0u &&
+        (opts->flags & NL_VERIFY_FLAG_NO_SIGNATURE) != 0u) {
+        return NL_E_INVALID_ARGUMENT;
+    }
     if ((opts->crl_data == NULL) != (opts->crl_len == 0)) {
         return NL_E_INVALID_ARGUMENT;
     }

@@ -71,7 +71,9 @@ nl_status nl_key_from_text(nl_key *out, const char *text) {
                           &n) == NL_OK &&
             n == NL_PUBLIC_KEY_BYTES) {
             out->kid = 0;
-            return NL_OK;
+            return nl_crypto_public_key_ok(out->public_key) == 0
+                       ? NL_OK
+                       : NL_E_MALFORMED;
         }
     }
 
@@ -116,6 +118,12 @@ nl_status nl_key_from_text(nl_key *out, const char *text) {
     if (r.err || !have_version || !have_kid || !have_public) {
         return NL_E_MALFORMED;
     }
+    /* A degenerate key (identity or another small-order point) verifies
+     * signatures that anyone can create, so refuse it at the boundary. */
+    if (nl_crypto_public_key_ok(out->public_key) != 0) {
+        nl_crypto_zero(out->public_key, sizeof(out->public_key));
+        return NL_E_MALFORMED;
+    }
     return NL_OK;
 }
 
@@ -138,7 +146,15 @@ nl_status nl_key_check_pinned(const nl_verify_options *opts,
     uint8_t fp[NL_HASH_BYTES];
     nl_status st;
 
-    if (opts == NULL || opts->expected_key_hash == NULL) {
+    if (opts == NULL) {
+        return NL_OK;
+    }
+    if (opts->expected_key_hash == NULL) {
+        /* Opt-in fail-closed mode: without a pinned fingerprint the caller
+         * cannot tell the vendor key from a substituted one. */
+        if ((opts->flags & NL_VERIFY_FLAG_REQUIRE_KEY_PIN) != 0u) {
+            return NL_E_KEY_MISMATCH;
+        }
         return NL_OK;
     }
     if (key == NULL) {

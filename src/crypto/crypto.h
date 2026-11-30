@@ -39,6 +39,13 @@ int nl_crypto_sign(uint8_t signature[NL_CRYPTO_SIGNATURE_BYTES],
 int nl_crypto_verify(const uint8_t signature[NL_CRYPTO_SIGNATURE_BYTES],
                      const void *message, size_t message_len,
                      const uint8_t public_key[NL_CRYPTO_PUBLIC_KEY_BYTES]);
+/* Validate an Ed25519 public key before it is trusted.  Rejects NULL,
+ * non-canonical encodings, and the eight small-order points (including the
+ * identity).  A small-order key makes signatures forgeable without the
+ * private key, so key parsing and verification both call this.
+ * Returns 0 for a usable key, -1 otherwise. */
+int nl_crypto_public_key_ok(
+    const uint8_t public_key[NL_CRYPTO_PUBLIC_KEY_BYTES]);
 int nl_crypto_equal(const void *a, const void *b, size_t len);
 void nl_crypto_zero(void *p, size_t len);
 

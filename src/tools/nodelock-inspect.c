@@ -33,6 +33,7 @@ static void usage(void) {
         "  --now <date|unix>      evaluation time (default: now)\n"
         "  --crl <file>           signed revocation list to enforce\n"
         "  --allow-vm-change      accept a VM where the license was issued\n"
+        "  --require-pin          fail unless --pin is also supplied\n"
         "  --flags <n>            advanced: replace verification flag bits\n"
         "  -v, --verbose          dump fingerprint parts and timing details\n"
         "  -q, --quiet            only print errors\n"
@@ -163,6 +164,8 @@ int main(int argc, char **argv) {
             do_check = 1;
         } else if (strcmp(arg, "--allow-vm-change") == 0) {
             flags |= NL_VERIFY_FLAG_ALLOW_VM_CHANGE;
+        } else if (strcmp(arg, "--require-pin") == 0) {
+            flags |= NL_VERIFY_FLAG_REQUIRE_KEY_PIN;
         } else if (nl_cli_is(arg, "--key")) {
             const char *v = nl_cli_value(argc, argv, &i, "--key");
             if (v == NULL) {

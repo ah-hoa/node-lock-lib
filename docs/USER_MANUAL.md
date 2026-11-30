@@ -482,11 +482,11 @@ opts.crl_len = crl_len;
 ```
 
 `nl_check` parses and verifies the CRL with the keys in `opts.keys`. A CRL whose
-`expires_at` is in the past is treated as stale and ignored, not as a global
-denial. Reissue the CRL before it expires if you rely on revocation. Once a
-check has accepted a CRL, the freshness pin remembers it: a later check that
-omits `crl_data` fails with `NL_E_CRL_REQUIRED` rather than silently skipping
-revocation.
+`expires_at` is in the past is no longer trusted: the check fails with
+`NL_E_CRL_EXPIRED` instead of silently disabling revocation. Reissue the CRL
+before it expires if you rely on revocation. Once a check has accepted a CRL,
+the freshness pin remembers it: a later check that omits `crl_data` fails with
+`NL_E_CRL_REQUIRED` rather than silently skipping revocation.
 
 ### 6.8 Virtual machines and CI
 
@@ -949,6 +949,7 @@ supplied, the license is also matched against the current machine and clock.
 | `--key <file\|text>` | Vendor public key. Repeatable, up to 16. Accepts a file path, an `NLPUB1....` string, or a 64-character hex public key. |
 | `--pin <hash>` | Pinned public-key fingerprint (64 hex characters, print it with `--pin-gen`). Any license signed by a different key fails with `NL_E_KEY_MISMATCH`. |
 | `--pin-gen` | Print the fingerprint (`nl_key_fingerprint()`) of each `--key` and exit. Record the value at build time and embed it in the application. |
+| `--require-pin` | Fail unless `--pin` is also supplied. Use in scripts that must not silently trust an unpinned key. |
 | `--product <id>` | Require this exact product id; a license naming another product fails with `NL_E_PRODUCT_MISMATCH`. |
 | `--no-signature` | Parse without checking the signature. Debug only. |
 | `--check` | Also match against this machine, clock, and optional CRL. |
@@ -1265,6 +1266,7 @@ Verification flags:
 | `NL_VERIFY_FLAG_IGNORE_CLOCK_ROLLBACK` | Do not fail on a detected rollback. Debug/compatibility only. |
 | `NL_VERIFY_FLAG_ALLOW_VM_CHANGE` | Allow the machine's VM state to differ from the license. |
 | `NL_VERIFY_FLAG_STRICT_CLOCK` | Deprecated since 1.1.0: strict clock handling is the default and this flag is ignored. |
+| `NL_VERIFY_FLAG_REQUIRE_KEY_PIN` | Fail with `NL_E_KEY_MISMATCH` unless `expected_key_hash` is set. Combine with the pin in production so an omitted pin cannot trust a substituted key. Cannot be combined with `NL_VERIFY_FLAG_NO_SIGNATURE`. |
 
 Since 1.1.0 the options structure also carries two optional pins:
 
@@ -1458,7 +1460,8 @@ nl_crl_free(crl);
 
 `nl_crl_parse` verifies the CRL signature with `opts.keys` unless
 `NL_VERIFY_FLAG_NO_SIGNATURE` is set. An expired CRL (`now > crl->expires_at`)
-is ignored by `nl_crl_is_revoked`, which returns "not revoked".
+makes `nl_crl_is_revoked` return `NL_E_CRL_EXPIRED`, so callers fail closed
+instead of treating the license as unrevoked.
 
 ### 8.10 The local store and clock record
 
@@ -1754,6 +1757,7 @@ output buffer has room for the NUL terminator.
 | `21` | `NL_E_KEY_MISMATCH` | The signing key differs from the pinned fingerprint in `expected_key_hash`. |
 | `22` | `NL_E_CRL_ROLLBACK` | The supplied CRL is older than the freshness pin recorded by a previous check. |
 | `23` | `NL_E_CRL_REQUIRED` | A previous check accepted a CRL, but this check supplied none. |
+| `24` | `NL_E_CRL_EXPIRED` | The supplied CRL is past its `expires_at`; revocation cannot be trusted. |
 
 Since 1.1.0 the verification options carry two new optional pins (see
 section 8.6): `expected_product_id` and `expected_key_hash`.
@@ -1970,7 +1974,8 @@ Behaviour worth knowing:
 - A CRL older than the pinned `issued_at` is rejected with
   `NL_E_CRL_ROLLBACK`, even if the CRL itself is validly signed and not yet
   expired. Passing a genuinely newer CRL updates the pin.
-- Once a pin exists, a check without a CRL fails with `NL_E_CRL_REQUIRED`.
+- Once a pin exists, a check without a CRL fails with `NL_E_CRL_REQUIRED`, and
+  an expired CRL fails with `NL_E_CRL_EXPIRED` rather than being ignored.
 - Deleting both the clock record and its anchor resets first-run state. A
   determined local administrator can therefore start from a lower clock; a TPM
   NV monotonic counter would be needed to close that gap.
@@ -2069,6 +2074,14 @@ Since 1.1.0 the verifier itself can enforce both bindings:
   and pass the 32-byte fingerprint as `expected_key_hash` (or `--pin`). A
   license signed by any other key fails with `NL_E_KEY_MISMATCH`, even if
   that key carries a valid key id you also ship.
+- Add `NL_VERIFY_FLAG_REQUIRE_KEY_PIN` so a build that forgets to set the pin
+  fails with `NL_E_KEY_MISMATCH` instead of trusting the key file that happens
+  to be on disk. The flag cannot be combined with `NO_SIGNATURE`.
+
+Public-key text and files are also validated: non-canonical encodings and the
+eight small-order Ed25519 points (including the identity) are rejected as
+malformed. An identity key would otherwise make every message verify under a
+signature that requires no private key.
 
 Older code compared `info.product_id` manually; that check alone no longer
 protects against a substituted public key, so prefer the verifier-side pins.
@@ -2109,10 +2122,11 @@ expiry as a commercial control, not a high-security guarantee.
 
 Revocation only works if the client receives the CRL. If the application is
 fully offline and never updates its CRL, a revoked license continues to work.
-Since 1.1.0 a replayed *older* CRL is rejected via the freshness pin and an
-omitted CRL after a pin exists returns `NL_E_CRL_REQUIRED`, but the pin cannot
-force a client to download a new list. Design your update channel accordingly,
-and use short CRL expiry windows if you need revocation to be meaningful.
+Since 1.1.0 a replayed *older* CRL is rejected via the freshness pin, an
+omitted CRL after a pin exists returns `NL_E_CRL_REQUIRED`, and an expired CRL
+returns `NL_E_CRL_EXPIRED`. The pin still cannot force a client to download a
+new list. Design your update channel accordingly, and use short CRL expiry
+windows if you need revocation to be meaningful.
 
 ### 12.9 Anti-tampering
 
@@ -2197,9 +2211,9 @@ accepted CRL. Ship a newer CRL; never hand the client a stale revocation list.
 
 ### "license revoked (10)"
 
-The license id is in the supplied CRL. If the CRL is stale, it is ignored; if it
-is current, the license is revoked. Issue a new license with a new id if the
-customer should continue.
+The license id is in the supplied CRL. If the CRL has expired, the check stops
+with `NL_E_CRL_EXPIRED` before this test; if it is current, the license is
+revoked. Issue a new license with a new id if the customer should continue.
 
 ### "store_available" is 0
 

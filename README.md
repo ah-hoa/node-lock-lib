@@ -16,12 +16,16 @@ both a C API and a header-only C++17 RAII wrapper.
 - **Key and product pinning** — verification can pin the BLAKE2b-256
   fingerprint of the trusted public key and the exact product id, so a
   substituted key or a licence for another product fails closed.
+  `NL_VERIFY_FLAG_REQUIRE_KEY_PIN` makes the pin mandatory, and degenerate
+  Ed25519 keys (the identity point and the other small-order points) are
+  rejected before verification.
 - **Feature and version aware** — per-feature entitlements, expiry, grace
   periods, and maximum program version.
 - **Two delivery formats** — a copy-pasteable text key (`NLL1....`) or a
   compact binary file.
 - **Revocable offline** — signed certificate revocation lists (CRLs), with a
-  freshness pin so a replayed or rolled-back CRL is rejected.
+  freshness pin so a replayed or rolled-back CRL is rejected. An expired CRL
+  fails closed instead of silently disabling revocation.
 - **Clock-tamper resistant by default** — a machine-bound high-water-mark
   store and monotonic anchors detect wall-clock rollback; rollback is fatal
   unless explicitly tolerated, and caller-supplied evaluation times are
@@ -274,8 +278,10 @@ int main(void) {
     opts.expected_product_id = "demo-app";
 
     /* Pin the public key fingerprint so a substituted key cannot be
-     * injected (compute once with nodelock-inspect --pin-gen). */
+     * injected (compute once with nodelock-inspect --pin-gen).  Keep the
+     * REQUIRE flag in production so a missing pin fails closed. */
     /* opts.expected_key_hash = pinned_fingerprint; */
+    /* opts.flags |= NL_VERIFY_FLAG_REQUIRE_KEY_PIN; */
 
     /* Accepts either an "NLL1...." text key or a file path. */
     st = nl_check("license.txt", &opts, (int64_t)time(NULL), &info);
@@ -415,7 +421,8 @@ protection:
   has accepted. A replayed or older CRL is rejected with
   `NL_E_CRL_ROLLBACK` even if the anchor store was wiped. Once a CRL has been
   accepted, omitting it returns `NL_E_CRL_REQUIRED` instead of silently
-  disabling revocation.
+  disabling revocation. An expired CRL returns `NL_E_CRL_EXPIRED` rather than
+  being ignored, so a revoked license cannot outlive its revocation list.
 
 An anchor newer than the clock record wins (and marks the clock store
 tampered); if both sources are missing the check proceeds normally. Deleting
@@ -674,14 +681,21 @@ The generated site is written to `build/docs/html/index.html`. Doxygen uses
 - Pin what you verify: record the output of `nodelock-inspect --pin-gen` at
   build time and pass it via `expected_key_hash`, and set
   `expected_product_id` (or `--product`) so a license for a different product
-  is not silently accepted.
+  is not silently accepted. Add `NL_VERIFY_FLAG_REQUIRE_KEY_PIN` so an
+  accidentally omitted pin is a hard failure instead of trusting whatever key
+  file happens to be on disk.
+- Public keys are validated before use: non-canonical encodings and the eight
+  small-order Ed25519 points (including the identity) are rejected with
+  `NL_E_MALFORMED`. Without that check an identity key would verify a
+  signature that anyone can construct.
 - `NL_VERIFY_FLAG_NO_SIGNATURE` and `NL_VERIFY_FLAG_IGNORE_CLOCK_ROLLBACK`
   are for inspection and debugging. Never enable them in an enforcement path.
 - Pass `now_unix = 0` to `nl_check` in production. A non-zero value is accepted
   only when it is within 300 seconds of the platform clock and is then replaced
   by platform time, so callers cannot bypass expiry with an old timestamp.
 - Supply the current CRL on every check after the first accepted one; omitting
-  it returns `NL_E_CRL_REQUIRED`. Also pin `expected_key_hash` and
+  it returns `NL_E_CRL_REQUIRED` and an expired list returns
+  `NL_E_CRL_EXPIRED`. Also pin `expected_key_hash` and
   `expected_product_id` so a swapped key or another product's license is
   rejected.
 - A fingerprint is a convenience binding, not a cryptographic identity. Use

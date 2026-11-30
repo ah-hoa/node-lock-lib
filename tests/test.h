@@ -133,6 +133,7 @@ void test_security_null_keys(void);
 void test_security_caller_time(void);
 void test_security_crl_omission(void);
 void test_security_unpinned_key(void);
+void test_security_forged_key(void);
 void test_security_debug_flags(void);
 void test_security_clock_reset_limitation(void);
 
