@@ -716,6 +716,12 @@ int nl_fi_tpm_nv_seed_wrong_size(const char *app_name) {
                              &created);
     nl_tpm_nv_close(ctx, &created);
     nl_tpm_fini(ctx, tcti);
+    /* Re-running the test against the same TPM (CI runs `tpm_real` from ctest
+     * and again as an explicit step) finds the index already defined.  That
+     * is the expected seeded state, so treat NV_DEFINED as success. */
+    if (nl_tpm_nv_rc_is(rc, TPM2_RC_NV_DEFINED)) {
+        return 0;
+    }
     return (int)rc;
 }
 #endif

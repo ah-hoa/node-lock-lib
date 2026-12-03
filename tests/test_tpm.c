@@ -180,6 +180,9 @@ static void tpm_check_nv_blob(void) {
     {
         const char *bad_app = "nodelock-tpm-nv-wrong";
         CHECK_INT(nl_fi_tpm_nv_seed_wrong_size(bad_app), 0);
+        /* CI runs tpm_real twice against the same TPM; seeding must be
+         * idempotent rather than failing with NV_DEFINED. */
+        CHECK_INT(nl_fi_tpm_nv_seed_wrong_size(bad_app), 0);
         CHECK_STATUS(nl_platform_nv_blob_read(bad_app, out, sizeof(out), &len,
                                               &found),
                      NL_E_TPM);
