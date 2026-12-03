@@ -494,3 +494,124 @@ void test_store_crl_pin(void) {
     nl_test_anchor_clear(app);
     nl_test_remove(crl_file);
 }
+
+/* The TPM NV anchor keeps the clock and CRL high-water marks outside the
+ * store directory *and* outside the registry/file anchor.  Without NV support
+ * the same calls must remain a clean no-op. */
+void test_store_nv_anchor(void) {
+    nl_store *store = NULL;
+    int64_t seen = 0;
+    int64_t value = 0;
+    int found = 0;
+    int tampered = 0;
+    char clock_path[1200];
+    char crl_file[1200];
+    const char *app = "nl-store-nv";
+
+    store_env_begin();
+    nl_test_anchor_clear(app);
+    CHECK_STATUS(nl_store_open(&store, app), NL_OK);
+    if (store == NULL) {
+        return;
+    }
+    derive_clock_path(nl_store_path(store), clock_path, sizeof(clock_path));
+    nl_test_store_file_path(app, "crl.bin", crl_file, sizeof(crl_file));
+    nl_test_remove(clock_path);
+    nl_test_remove(crl_file);
+
+    /* Probe by actually writing a record: on some machines TBS/tpm2-tss can
+     * read the public area of the (absent) index but lacks the owner
+     * authorization needed to create one, so a plain read is not enough. */
+    {
+        nl_status probe = NL_E_UNSUPPORTED;
+        if (nl_platform_nv_anchor_write(app, "probe", 1) == NL_OK) {
+            probe = nl_platform_nv_anchor_read(app, "probe", &value, &found);
+        }
+        if (probe != NL_OK || found != 1 || value != 1) {
+            /* TPM-off / no-NV-permission machine: local anchors still work. */
+            CHECK_STATUS(nl_store_clock_write(store, "lic", 100), NL_OK);
+            CHECK_STATUS(nl_store_clock_read(store, "lic", &seen), NL_OK);
+            CHECK_INT(seen, 100);
+            nl_test_anchor_clear(app);
+            nl_test_remove(clock_path);
+            nl_test_remove(crl_file);
+            nl_store_close(store);
+            return;
+        }
+        CHECK_STATUS(nl_platform_nv_anchor_reset(app), NL_OK);
+    }
+
+    /* Clock values are mirrored into NV. */
+    CHECK_STATUS(nl_store_clock_write(store, "lic", 100), NL_OK);
+    CHECK_STATUS(nl_platform_nv_anchor_read(app, "lic", &value, &found),
+                 NL_OK);
+    CHECK_INT(found, 1);
+    CHECK_INT(value, 100);
+
+    /* Deleting both local sources (clock file and registry/file anchor) does
+     * not reset the high-water mark. */
+    nl_test_remove(clock_path);
+    nl_test_anchor_clear_local(app);
+    CHECK_STATUS(nl_store_clock_read_ex(store, "lic", &seen, &tampered),
+                 NL_OK);
+    CHECK_INT(seen, 100);
+    CHECK_INT(tampered, 0);
+
+    /* NV writes are monotonic: a lower clock write cannot lower the mark. */
+    CHECK_STATUS(nl_store_clock_write(store, "lic", 50), NL_OK);
+    CHECK_STATUS(nl_platform_nv_anchor_read(app, "lic", &value, &found),
+                 NL_OK);
+    CHECK_INT(value, 100);
+    CHECK_STATUS(nl_store_clock_read_ex(store, "lic", &seen, &tampered),
+                 NL_OK);
+    CHECK_INT(seen, 100);
+    CHECK_INT(tampered, 1);
+
+    /* The CRL freshness pin gets the same treatment. */
+    CHECK_STATUS(nl_store_crl_pin_write(store, 1700000000), NL_OK);
+    nl_test_remove(crl_file);
+    nl_test_anchor_clear_local(app);
+    CHECK_STATUS(nl_store_crl_pin_read(store, &value, &found), NL_OK);
+    CHECK_INT(found, 1);
+    CHECK_INT(value, 1700000000);
+
+    CHECK_STATUS(nl_store_crl_pin_write(store, 1600000000), NL_OK);
+    CHECK_STATUS(nl_store_crl_pin_read(store, &value, &found), NL_OK);
+    CHECK_INT(value, 1700000000);
+
+    /* Resetting the NV index (administrative wipe) removes the anchors. */
+    CHECK_STATUS(nl_platform_nv_anchor_reset(app), NL_OK);
+    nl_test_anchor_clear_local(app);
+    nl_test_remove(clock_path);
+    nl_test_remove(crl_file);
+    CHECK_STATUS(nl_store_clock_read(store, "lic", &seen), NL_E_NOT_FOUND);
+    CHECK_STATUS(nl_store_crl_pin_read(store, &value, &found),
+                 NL_E_NOT_FOUND);
+
+    /* Guard rails on the public platform entry points. */
+    CHECK_STATUS(nl_platform_nv_anchor_read(NULL, "rec", &value, &found),
+                 NL_E_INVALID_ARGUMENT);
+    CHECK_STATUS(nl_platform_nv_anchor_read(app, NULL, &value, &found),
+                 NL_E_INVALID_ARGUMENT);
+    CHECK_STATUS(nl_platform_nv_anchor_read(app, "", &value, &found),
+                 NL_E_INVALID_ARGUMENT);
+    CHECK_STATUS(nl_platform_nv_anchor_read(app, "rec", NULL, &found),
+                 NL_E_INVALID_ARGUMENT);
+    CHECK_STATUS(nl_platform_nv_anchor_read(app, "rec", &value, NULL),
+                 NL_E_INVALID_ARGUMENT);
+    CHECK_STATUS(nl_platform_nv_anchor_write(NULL, "rec", 1),
+                 NL_E_INVALID_ARGUMENT);
+    CHECK_STATUS(nl_platform_nv_anchor_write(app, NULL, 1),
+                 NL_E_INVALID_ARGUMENT);
+    CHECK_STATUS(nl_platform_nv_anchor_write(app, "rec", -1),
+                 NL_E_INVALID_ARGUMENT);
+    CHECK_STATUS(nl_platform_nv_anchor_reset(NULL),
+                 NL_E_INVALID_ARGUMENT);
+    CHECK_STATUS(nl_platform_nv_anchor_reset("bad/name"),
+                 NL_E_INVALID_ARGUMENT);
+
+    nl_test_anchor_clear(app);
+    nl_test_remove(clock_path);
+    nl_test_remove(crl_file);
+    nl_store_close(store);
+}

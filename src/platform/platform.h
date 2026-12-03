@@ -55,6 +55,41 @@ nl_status nl_platform_anchor_read(const char *app_name,
                                   const char *record_name, int64_t *value,
                                   int *found);
 
+/* TPM NVRAM anchor table.
+ *
+ * The file/registry anchor above survives deletion of the store directory but
+ * is still local state: an administrator who removes both the protected record
+ * and the anchor resets the clock.  In a NODELOCK_TPM build the same
+ * high-water marks are also kept in a small app-scoped TPM NV index, which
+ * makes deleting local state non-resetting.
+ *
+ * The index holds one compact table of SHA-256(record_name) -> int64 values.
+ * Writes are monotonic: an existing record is only raised, never lowered.
+ *
+ * Returns NL_E_UNSUPPORTED when the build/runtime cannot provide NV anchors
+ * (NODELOCK_TPM=OFF, no TPM, or no permission to create/read the index).  All
+ * other errors must be treated as fail-closed by callers.  Reads use the same
+ * convention as nl_platform_anchor_read(): NL_OK with *found == 0 when the
+ * record (or the whole index) does not exist. */
+nl_status nl_platform_nv_anchor_write(const char *app_name,
+                                      const char *record_name, int64_t value);
+nl_status nl_platform_nv_anchor_read(const char *app_name,
+                                     const char *record_name, int64_t *value,
+                                     int *found);
+/* Administrative reset: undefine the app's NV index (or clear the test mock).
+ * NL_E_UNSUPPORTED when NV anchors are unavailable; an absent index is OK. */
+nl_status nl_platform_nv_anchor_reset(const char *app_name);
+
+/* Low-level transport implemented by the TPM backends.  The shared table
+ * code in nv_anchor.c is platform independent, which keeps the wire format
+ * identical on tpm2-tss and TBS. */
+#define NL_PLATFORM_NV_BLOB_SIZE 512u
+nl_status nl_platform_nv_blob_read(const char *app_name, uint8_t *out,
+                                   size_t cap, size_t *out_len, int *found);
+nl_status nl_platform_nv_blob_write(const char *app_name,
+                                    const uint8_t *data, size_t len);
+nl_status nl_platform_nv_blob_reset(const char *app_name);
+
 /* Hardware (CPUID leaf 1, ECX bit 31) hypervisor-detection helper.
  * Returns 1 when the CPU advertises a hypervisor, 0 otherwise. */
 int nl_platform_cpu_hypervisor(void);

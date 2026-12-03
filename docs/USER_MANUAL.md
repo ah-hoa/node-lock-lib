@@ -1954,13 +1954,16 @@ closed.
 ### 11.3 Anchors and the CRL freshness pin
 
 Deleting or rolling back the clock store must not reset expiry protection, so
-`nl_check` maintains two monotonic anchors **outside** the store, per license
-id:
+`nl_check` maintains monotonic anchors **outside** the store, per license id:
 
 - Windows: the `HKCU\Software\NodeLock\Anchor\<app>` registry key, one
   binary record per anchor.
 - Linux: `$XDG_CONFIG_HOME/nodelock/<app>/anchor` (falling back to
   `~/.config/nodelock/<app>/anchor`), with one `<record> <value>` line per
+  anchor.
+- TPM NV (when a TPM is available in a `NODELOCK_TPM=ON` build): a single
+  app-scoped NV index holding a table of `SHA-256(record) -> int64` entries.
+  This survives deletion of the store directory and the registry/config-file
   anchor.
 
 The clock anchor records the newest `last_seen` any verified check wrote,
@@ -1969,6 +1972,8 @@ keyed by license id; the single `_crl` record holds the newest CRL
 section 8.6) is the function behind `nodelock-inspect --pin-gen`.
 Behaviour worth knowing:
 
+- Reads take the maximum of the protected record, the OS anchor, and the NV
+  anchor. NV writes are monotonic: an existing entry can only be raised.
 - If the clock record is missing but a newer anchor exists, the anchor value
   is used and the store is treated as tampered.
 - A CRL older than the pinned `issued_at` is rejected with
@@ -1976,9 +1981,14 @@ Behaviour worth knowing:
   expired. Passing a genuinely newer CRL updates the pin.
 - Once a pin exists, a check without a CRL fails with `NL_E_CRL_REQUIRED`, and
   an expired CRL fails with `NL_E_CRL_EXPIRED` rather than being ignored.
-- Deleting both the clock record and its anchor resets first-run state. A
-  determined local administrator can therefore start from a lower clock; a TPM
-  NV monotonic counter would be needed to close that gap.
+- Creating or writing the NV index needs TPM owner authorization. If it is
+  unavailable the NV anchor is skipped (treated as unsupported), so the check
+  still runs; the OS anchor and protected record still apply.
+- Deleting the clock record *and* the OS anchor is no longer enough when an NV
+  anchor exists. Without a usable NV anchor it still resets first-run state, so
+  a determined local administrator can start from a lower clock. The NV index
+  is a rollback anchor, not a hardware monotonic counter: an administrator
+  with owner authorization can undefine it or run `tpm2_clear`.
 
 ### 11.4 Protection methods
 
@@ -2014,6 +2024,9 @@ records use the software protection above.
   deliberately.
 - **Clock sealing:** the clock record is sealed to the TPM. Unsealing is
   machine-bound and fails closed if the blob is moved.
+- **Rollback anchor:** clock and CRL high-water marks are mirrored into a TPM
+  NV index using raw TPM 2.0 NV commands (TBS on Windows, tpm2-tss NV on
+  Linux). The index is created on first use and only ever raised.
 
 Platform details:
 

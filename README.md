@@ -422,14 +422,32 @@ protection:
   `NL_E_CRL_ROLLBACK` even if the anchor store was wiped. Once a CRL has been
   accepted, omitting it returns `NL_E_CRL_REQUIRED` instead of silently
   disabling revocation. An expired CRL returns `NL_E_CRL_EXPIRED` rather than
-  being ignored, so a revoked license cannot outlive its revocation list.
+  being ignored, so a revoked license cannot outlive its revocation list;
+- a **TPM NV anchor** (when a TPM is available and the build has
+  `NODELOCK_TPM=ON`) mirroring both high-water marks into a single app-scoped
+  NV index. It lives in TPM non-volatile memory, so it survives deletion of the
+  store directory *and* the registry/config-file anchor.
+
+The NV index holds a small table of `SHA-256(record name) -> int64` entries
+(clock records by license id, plus `_crl`). Writes are monotonic: an existing
+entry can only be raised, never lowered. Reads take the maximum of the
+protected record, the OS anchor, and the NV anchor, so a rolled-back local
+store cannot lower the mark. Creating or writing the index requires TPM owner
+authorization; if that is unavailable the NV path is treated as unsupported
+rather than fatal, so machines without owner auth still run.
 
 An anchor newer than the clock record wins (and marks the clock store
-tampered); if both sources are missing the check proceeds normally. Deleting
-**both** the clock record and its anchor resets the first-run state, so an
-attacker with full control of the machine can start from a lower time. Closing
-that gap requires a TPM NV monotonic counter; the current offline design does
-not claim to prevent it.
+tampered); if every source is missing the check proceeds normally. When no NV
+anchor is available (no TPM, `NODELOCK_TPM=OFF`, or the index cannot be
+created), deleting **both** the clock record and its OS anchor still resets the
+first-run state, so an attacker with full control of such a machine can start
+from a lower time.
+
+The NV index is a rollback anchor, not a hardware monotonic counter: an
+administrator with TPM owner authorization can undefine the index or run
+`tpm2_clear`, and firmware/TPM resets can remove it. It raises the cost of a
+reset attack (local file deletion is no longer enough) but is not a defence
+against a privileged attacker with owner auth.
 
 On each check the stored high-water mark is compared with the current time. A
 backwards jump larger than `clock_rollback_tolerance` sets
@@ -476,6 +494,11 @@ records use the software protection described above.
   component. `--no-tpm` / `NL_MACHINE_FLAG_SKIP_TPM` deliberately omits it.
 - **Clock sealing** — the clock record is sealed to the TPM. Unsealing is
   machine-bound and fails closed if the blob is moved.
+- **Rollback anchor** — clock and CRL high-water marks are mirrored into a TPM
+  NV index (raw TPM 2.0 NV commands over TBS on Windows, tpm2-tss NV on Linux).
+  The NV index is created on first use and only ever raised. It requires owner
+  authorization; when that is unavailable the anchor is skipped rather than
+  failing the check.
 
 Platform details:
 

@@ -129,15 +129,18 @@ target_link_libraries(nodelock PRIVATE ${NL_CRYPTO_LIBS})
 if(WIN32)
     target_sources(nodelock PRIVATE src/platform/platform_windows.c)
     if(NODELOCK_TPM)
-        target_sources(nodelock PRIVATE src/platform/tpm_windows.c)
+        target_sources(nodelock PRIVATE
+            src/platform/tpm_windows.c
+            src/platform/nv_anchor.c)
     endif()
     target_link_libraries(nodelock PRIVATE
-        bcrypt crypt32 iphlpapi ncrypt advapi32)
+        bcrypt crypt32 iphlpapi ncrypt advapi32 tbs)
 elseif(UNIX AND NOT APPLE)
     target_sources(nodelock PRIVATE
         src/platform/platform_linux.c
         src/platform/tpm_linux.c)
     if(NODELOCK_TPM)
+        target_sources(nodelock PRIVATE src/platform/nv_anchor.c)
         find_package(PkgConfig QUIET)
         if(PkgConfig_FOUND)
             pkg_check_modules(TSS2 QUIET tss2-esys tss2-tctildr tss2-mu)

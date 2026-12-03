@@ -622,15 +622,28 @@ void test_security_clock_reset_limitation(void) {
     CHECK_STATUS(nl_check_at(text, &opts, 1700000000, &info),
                  NL_E_CLOCK_ROLLBACK);
 
-    /* Removing the anchor as well resets first-run state: this is the known
-     * offline limitation, not a regression. */
-    nl_test_anchor_clear(product);
+    /* Removing the local anchor and clock file as well is the known offline
+     * limitation *unless* a TPM NV anchor is available: then the NV table
+     * still holds the high-water mark and the rollback is still caught. */
+    nl_test_anchor_clear_local(product);
     CHECK_STATUS(nl_store_open(&store, product), NL_OK);
     CHECK_STATUS(nl_store_clock_clear(store), NL_OK);
     nl_store_close(store);
     store = NULL;
-    memset(&info, 0, sizeof(info));
-    CHECK_STATUS(nl_check_at(text, &opts, 1700000000, &info), NL_OK);
+    {
+        int64_t nv_value = 0;
+        int have_nv = 0;
+        nl_status nv_st = nl_platform_nv_anchor_read(product, "SEC-CLOCK-1",
+                                                     &nv_value, &have_nv);
+        int nv_backed = nv_st == NL_OK && have_nv && nv_value >= 1700000100;
+        memset(&info, 0, sizeof(info));
+        if (nv_backed) {
+            CHECK_STATUS(nl_check_at(text, &opts, 1700000000, &info),
+                         NL_E_CLOCK_ROLLBACK);
+        } else {
+            CHECK_STATUS(nl_check_at(text, &opts, 1700000000, &info), NL_OK);
+        }
+    }
 
     sec_reset_store(product);
     nl_keypair_free(&keypair);

@@ -23,7 +23,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if defined(_WIN32) || (defined(__linux__) && defined(NODELOCK_HAVE_TSS2))
+#if defined(NODELOCK_TPM) && \
+    (defined(_WIN32) || (defined(__linux__) && defined(NODELOCK_HAVE_TSS2)))
 
 static const char tpm_app[] = "nodelock-tpm-test";
 #if defined(_WIN32)
@@ -110,6 +111,85 @@ static void tpm_check_bad_method(void) {
     free(plain);
 }
 
+/* Exercise the raw NV blob entry points.  Machines where the NV index cannot
+ * be created (no owner authorization, blocked by policy) skip the positive
+ * roundtrip after the argument-validation checks. */
+static void tpm_check_nv_blob(void) {
+    uint8_t a[NL_PLATFORM_NV_BLOB_SIZE];
+    uint8_t b[NL_PLATFORM_NV_BLOB_SIZE];
+    uint8_t out[NL_PLATFORM_NV_BLOB_SIZE];
+    const char *app = "nodelock-tpm-nv";
+    size_t len = 0;
+    int found = 0;
+    size_t i;
+    nl_status st;
+
+    for (i = 0; i < sizeof(a); ++i) {
+        a[i] = (uint8_t)(i * 7u + 1u);
+        b[i] = (uint8_t)(i * 13u + 5u);
+    }
+
+    CHECK_STATUS(nl_platform_nv_blob_read(NULL, out, sizeof(out), &len,
+                                          &found),
+                 NL_E_INVALID_ARGUMENT);
+    CHECK_STATUS(nl_platform_nv_blob_read(app, NULL, sizeof(out), &len,
+                                          &found),
+                 NL_E_INVALID_ARGUMENT);
+    CHECK_STATUS(nl_platform_nv_blob_read(app, out, sizeof(out) - 1u, &len,
+                                          &found),
+                 NL_E_INVALID_ARGUMENT);
+    CHECK_STATUS(nl_platform_nv_blob_read(app, out, sizeof(out), NULL, &found),
+                 NL_E_INVALID_ARGUMENT);
+    CHECK_STATUS(nl_platform_nv_blob_read(app, out, sizeof(out), &len, NULL),
+                 NL_E_INVALID_ARGUMENT);
+    CHECK_STATUS(nl_platform_nv_blob_write(NULL, a, sizeof(a)),
+                 NL_E_INVALID_ARGUMENT);
+    CHECK_STATUS(nl_platform_nv_blob_write(app, NULL, sizeof(a)),
+                 NL_E_INVALID_ARGUMENT);
+    CHECK_STATUS(nl_platform_nv_blob_write(app, a, sizeof(a) - 1u),
+                 NL_E_INVALID_ARGUMENT);
+    CHECK_STATUS(nl_platform_nv_blob_reset(NULL), NL_E_INVALID_ARGUMENT);
+
+    st = nl_platform_nv_blob_write(app, a, sizeof(a));
+    if (st != NL_OK) {
+        printf("      (NV index unavailable on this host; skipping NV checks)\n");
+        return;
+    }
+
+    CHECK_STATUS(nl_platform_nv_blob_read(app, out, sizeof(out), &len, &found),
+                 NL_OK);
+    CHECK_INT(found, 1);
+    CHECK_INT(len, sizeof(a));
+    CHECK(memcmp(out, a, sizeof(a)) == 0);
+
+    CHECK_STATUS(nl_platform_nv_blob_write(app, b, sizeof(b)), NL_OK);
+    CHECK_STATUS(nl_platform_nv_blob_read(app, out, sizeof(out), &len, &found),
+                 NL_OK);
+    CHECK_INT(found, 1);
+    CHECK(memcmp(out, b, sizeof(b)) == 0);
+
+    CHECK_STATUS(nl_platform_nv_blob_reset(app), NL_OK);
+    CHECK_STATUS(nl_platform_nv_blob_read(app, out, sizeof(out), &len, &found),
+                 NL_OK);
+    CHECK_INT(found, 0);
+    CHECK_STATUS(nl_platform_nv_blob_reset(app), NL_OK);
+
+#if defined(NODELOCK_FAULT_INJECTION) && defined(__linux__)
+    /* An existing index with the wrong data size must fail closed on read,
+     * write and reset instead of being treated as a missing anchor. */
+    {
+        const char *bad_app = "nodelock-tpm-nv-wrong";
+        CHECK_INT(nl_fi_tpm_nv_seed_wrong_size(bad_app), 0);
+        CHECK_STATUS(nl_platform_nv_blob_read(bad_app, out, sizeof(out), &len,
+                                              &found),
+                     NL_E_TPM);
+        CHECK_STATUS(nl_platform_nv_blob_write(bad_app, a, sizeof(a)),
+                     NL_E_TPM);
+        CHECK_STATUS(nl_platform_nv_blob_reset(bad_app), NL_E_TPM);
+    }
+#endif
+}
+
 void test_tpm_real(void) {
     char kind[16];
     uint8_t ek_a[NL_HASH_BYTES];
@@ -177,6 +257,7 @@ void test_tpm_real(void) {
     /* This needs a TPM in mandatory builds: unprotect rejects the missing
      * device before it can inspect the method byte. */
     tpm_check_bad_method();
+    tpm_check_nv_blob();
 
     /* ---- Positive: detection and identity. ---- */
     memset(kind, 0, sizeof(kind));

@@ -42,6 +42,58 @@ static void fi_write_u32le(uint8_t *out, uint32_t value) {
     out[3] = (uint8_t)((value >> 24) & 0xFFu);
 }
 
+#if defined(_WIN32)
+static void fi_write_u16be(uint8_t *out, uint16_t value) {
+    out[0] = (uint8_t)(value >> 8);
+    out[1] = (uint8_t)(value & 0xFFu);
+}
+
+static void fi_write_u32be(uint8_t *out, uint32_t value) {
+    out[0] = (uint8_t)(value >> 24);
+    out[1] = (uint8_t)((value >> 16) & 0xFFu);
+    out[2] = (uint8_t)((value >> 8) & 0xFFu);
+    out[3] = (uint8_t)(value & 0xFFu);
+}
+
+static uint32_t fi_read_u32be(const uint8_t *in) {
+    return ((uint32_t)in[0] << 24) | ((uint32_t)in[1] << 16) |
+           ((uint32_t)in[2] << 8) | (uint32_t)in[3];
+}
+
+/* Build a session command: header + owner handle [+ index] + one PW session.
+ * The size field is filled in before returning. */
+static size_t fi_tbs_cmd(uint8_t *cmd, uint32_t cc, uint32_t index,
+                         int with_index) {
+    size_t off;
+
+    memset(cmd, 0, 96);
+    off = 10u;
+    fi_write_u32be(cmd + off, 0x40000001u); /* owner */
+    off += 4u;
+    if (with_index) {
+        fi_write_u32be(cmd + off, index);
+        off += 4u;
+    }
+    fi_write_u32be(cmd + off, 1u); /* one session */
+    off += 4u;
+    fi_write_u32be(cmd + off, 0x40000009u); /* PW */
+    off += 4u;
+    fi_write_u16be(cmd + off, 0u); /* nonce */
+    off += 2u;
+    cmd[off++] = 0u; /* attributes */
+    fi_write_u16be(cmd + off, 0u); /* hmac */
+    off += 2u;
+    fi_write_u16be(cmd, 0x8002u);
+    fi_write_u32be(cmd + 6u, cc);
+    return off;
+}
+
+static size_t fi_tbs_finish(uint8_t *cmd, size_t off) {
+    fi_write_u32be(cmd + 2u, (uint32_t)off);
+    return off;
+}
+#endif
+
 static void fi_write_i64le(uint8_t *out, int64_t value) {
     uint64_t u = (uint64_t)value;
     size_t i;
@@ -67,6 +119,32 @@ static void fi_clock_path(const char *license_path, char *out, size_t out_cap) {
     }
     memcpy(out, license_path, prefix);
     memcpy(out + prefix, "clock.bin", strlen("clock.bin") + 1u);
+}
+
+/* Write a protected NLP1 envelope around arbitrary plaintext. */
+static void fi_write_protected(const char *path, const char *app,
+                               const uint8_t *plain, size_t len) {
+    uint8_t *prot = NULL;
+    size_t prot_len = 0;
+    uint8_t *file;
+    size_t file_len;
+    nl_status st = nl_platform_protect(app, plain, len, &prot, &prot_len);
+
+    CHECK_STATUS(st, NL_OK);
+    if (st != NL_OK) {
+        return;
+    }
+    file_len = 8u + prot_len;
+    file = (uint8_t *)malloc(file_len);
+    CHECK(file != NULL);
+    if (file != NULL) {
+        memcpy(file, "NLP1", 4u);
+        nl_write_u32le(file + 4u, (uint32_t)prot_len);
+        memcpy(file + 8u, prot, prot_len);
+        CHECK_STATUS(nl_platform_write_file(path, file, file_len), NL_OK);
+        free(file);
+    }
+    nl_free(prot);
 }
 
 /* Build a complete TPM-sealed clock file:
@@ -610,6 +688,507 @@ void test_fault_store(void) {
     nl_fi_reset();
 #endif
 }
+
+/* Fault and corruption cases for the TPM NV anchor table.  The fake TPM
+ * stores the same blob format as a real index, so this exercises the shared
+ * nv_anchor.c logic. */
+void test_fault_nv(void) {
+#if defined(NODELOCK_FAULT_INJECTION) && defined(NODELOCK_TPM)
+    nl_store *store = NULL;
+    int64_t seen = 0;
+    int64_t value = 0;
+    int found = 0;
+    int tampered = 0;
+    char clock_path[1200];
+    char crl_path[1200];
+    const char *app = "nl-fi-nv";
+    uint8_t bad[NL_PLATFORM_NV_BLOB_SIZE];
+    size_t i;
+
+    /* Input guards on the fake NV backend itself. */
+    {
+        uint8_t tiny[8] = {0};
+        size_t small_len = 0;
+        int small_found = 0;
+        CHECK_STATUS(nl_fi_tpm_nv_read_fake(NULL, tiny, sizeof(tiny),
+                                            &small_len, &small_found),
+                     NL_E_INVALID_ARGUMENT);
+        CHECK_STATUS(nl_fi_tpm_nv_read_fake("x", NULL, sizeof(tiny),
+                                            &small_len, &small_found),
+                     NL_E_INVALID_ARGUMENT);
+        CHECK_STATUS(nl_fi_tpm_nv_read_fake("x", tiny, sizeof(tiny), NULL,
+                                            &small_found),
+                     NL_E_INVALID_ARGUMENT);
+        CHECK_STATUS(nl_fi_tpm_nv_read_fake("x", tiny, sizeof(tiny),
+                                            &small_len, NULL),
+                     NL_E_INVALID_ARGUMENT);
+        CHECK_STATUS(nl_fi_tpm_nv_write_fake(NULL, tiny, sizeof(tiny)),
+                     NL_E_INVALID_ARGUMENT);
+        CHECK_STATUS(nl_fi_tpm_nv_write_fake("x", NULL, sizeof(tiny)),
+                     NL_E_INVALID_ARGUMENT);
+        CHECK_STATUS(nl_fi_tpm_nv_write_fake("x", tiny,
+                                             NL_PLATFORM_NV_BLOB_SIZE + 1u),
+                     NL_E_INVALID_ARGUMENT);
+        CHECK_STATUS(nl_fi_tpm_nv_set(NULL, tiny, sizeof(tiny)),
+                     NL_E_INVALID_ARGUMENT);
+        CHECK_STATUS(nl_fi_tpm_nv_set("x", NULL, sizeof(tiny)),
+                     NL_E_INVALID_ARGUMENT);
+        CHECK_STATUS(nl_fi_tpm_nv_set("x", tiny,
+                                      NL_PLATFORM_NV_BLOB_SIZE + 1u),
+                     NL_E_INVALID_ARGUMENT);
+        CHECK_STATUS(nl_fi_tpm_nv_reset_fake(NULL), NL_E_INVALID_ARGUMENT);
+        CHECK_STATUS(nl_fi_tpm_nv_write_fake(app, tiny, sizeof(tiny)), NL_OK);
+        CHECK_STATUS(nl_fi_tpm_nv_read_fake(app, tiny, 1u, &small_len,
+                                            &small_found),
+                     NL_E_BUFFER_TOO_SMALL);
+        nl_fi_tpm_nv_clear_app(app);
+    }
+
+    fi_env_begin();
+    nl_fi_reset();
+    nl_test_anchor_clear(app);
+    CHECK_STATUS(nl_store_open(&store, app), NL_OK);
+    if (store == NULL) {
+        return;
+    }
+    fi_clock_path(nl_store_path(store), clock_path, sizeof(clock_path));
+    nl_test_store_file_path(app, "crl.bin", crl_path, sizeof(crl_path));
+    nl_test_remove(clock_path);
+
+    nl_fi_set_tpm_available(1);
+    CHECK_STATUS(nl_store_clock_write(store, "lic", 100), NL_OK);
+
+    /* The TPM is present but forced absent: NV is a hard failure, not a
+     * silent "no anchor". */
+    nl_fi_set_tpm_available(0);
+    CHECK_STATUS(nl_store_clock_read(store, "lic", &seen), NL_E_TPM);
+    nl_fi_set_tpm_available(1);
+
+    /* A read fault fails the check closed even though the primary record is
+     * intact. */
+    nl_fi_fail_once(NL_FI_TPM_NV_READ, 0);
+    CHECK_STATUS(nl_store_clock_read_ex(store, "lic", &seen, &tampered),
+                 NL_E_TPM);
+
+    /* A write fault is reported after the primary and file anchor write. */
+    nl_fi_fail_once(NL_FI_TPM_NV_WRITE, 0);
+    CHECK_STATUS(nl_store_clock_write(store, "lic", 200), NL_E_TPM);
+
+    /* Corrupt tables are rejected rather than treated as empty. */
+    memset(bad, 0, sizeof(bad));
+    memcpy(bad, "XXXX", 4u);
+    CHECK_STATUS(nl_fi_tpm_nv_set(app, bad, sizeof(bad)), NL_OK);
+    CHECK_STATUS(nl_store_clock_read(store, "lic", &seen), NL_E_MALFORMED);
+    CHECK_STATUS(nl_platform_nv_anchor_write(app, "lic", 1),
+                 NL_E_MALFORMED);
+
+    nl_fi_tpm_nv_clear_app(app);
+    memset(bad, 0, sizeof(bad));
+    memcpy(bad, "NLNV", 4u);
+    bad[4] = 2u;
+    CHECK_STATUS(nl_fi_tpm_nv_set(app, bad, sizeof(bad)), NL_OK);
+    CHECK_STATUS(nl_store_clock_read(store, "lic", &seen), NL_E_MALFORMED);
+    CHECK_STATUS(nl_platform_nv_anchor_write(app, "lic", 1),
+                 NL_E_MALFORMED);
+
+    nl_fi_tpm_nv_clear_app(app);
+    memset(bad, 0, sizeof(bad));
+    memcpy(bad, "NLNV", 4u);
+    bad[4] = 1u;
+    fi_write_u32le(bad + 8u, 13u);
+    CHECK_STATUS(nl_fi_tpm_nv_set(app, bad, sizeof(bad)), NL_OK);
+    CHECK_STATUS(nl_store_clock_read(store, "lic", &seen), NL_E_MALFORMED);
+
+    /* A short blob cannot be re-encoded in place. */
+    CHECK_STATUS(nl_fi_tpm_nv_set(app, bad, 10u), NL_OK);
+    CHECK_STATUS(nl_platform_nv_anchor_read(app, "lic", &value, &found),
+                 NL_E_MALFORMED);
+    CHECK_STATUS(nl_platform_nv_anchor_write(app, "lic", 300),
+                 NL_E_MALFORMED);
+
+    /* Negative values are corrupt on both read and update. */
+    nl_fi_tpm_nv_clear_app(app);
+    CHECK_STATUS(nl_platform_nv_anchor_write(app, "lic", 100), NL_OK);
+    {
+        uint8_t raw[NL_PLATFORM_NV_BLOB_SIZE];
+        size_t len = 0;
+        int have = 0;
+        CHECK_STATUS(nl_fi_tpm_nv_read_fake(app, raw, sizeof(raw), &len,
+                                            &have),
+                     NL_OK);
+        CHECK_INT(have, 1);
+        CHECK_INT(len, sizeof(raw));
+        memset(raw + 12u + 32u, 0xFF, 8u);
+        CHECK_STATUS(nl_fi_tpm_nv_set(app, raw, sizeof(raw)), NL_OK);
+    }
+    CHECK_STATUS(nl_platform_nv_anchor_read(app, "lic", &value, &found),
+                 NL_E_MALFORMED);
+    CHECK_STATUS(nl_platform_nv_anchor_write(app, "lic", 200),
+                 NL_E_MALFORMED);
+
+    /* A surviving NV mark above the primary is reported as tampering. */
+    nl_fi_tpm_nv_clear_app(app);
+    CHECK_STATUS(nl_platform_nv_anchor_write(app, "lic", 500), NL_OK);
+    CHECK_STATUS(nl_store_clock_read_ex(store, "lic", &seen, &tampered),
+                 NL_OK);
+    CHECK_INT(seen, 500);
+    CHECK_INT(tampered, 1);
+
+    /* Damaged primary: a surviving NV mark (and the OS anchor) still bound
+     * the high-water mark. */
+    CHECK_STATUS(nl_platform_anchor_write(app, "lic", 400), NL_OK);
+    CHECK_STATUS(nl_platform_write_file(clock_path, (const uint8_t *)"junk",
+                                        4u),
+                 NL_OK);
+    CHECK_STATUS(nl_store_clock_read_ex(store, "lic", &seen, &tampered),
+                 NL_OK);
+    CHECK_INT(seen, 500);
+    CHECK_INT(tampered, 1);
+
+    /* NV only: deleting the local anchor does not reset the mark. */
+    nl_test_anchor_clear_local(app);
+    CHECK_STATUS(nl_store_clock_read_ex(store, "lic", &seen, &tampered),
+                 NL_OK);
+    CHECK_INT(seen, 500);
+    CHECK_INT(tampered, 1);
+
+    /* Anchor only: an administrative NV wipe still leaves the OS anchor. */
+    nl_fi_tpm_nv_clear_app(app);
+    CHECK_STATUS(nl_platform_anchor_write(app, "lic", 400), NL_OK);
+    CHECK_STATUS(nl_store_clock_read_ex(store, "lic", &seen, &tampered),
+                 NL_OK);
+    CHECK_INT(seen, 400);
+    CHECK_INT(tampered, 1);
+
+    /* Neither source: the damaged primary is reported as malformed. */
+    nl_test_anchor_clear_local(app);
+    CHECK_STATUS(nl_store_clock_read_ex(store, "lic", &seen, &tampered),
+                 NL_E_MALFORMED);
+
+    /* Damaged primary and an NV read fault: fail closed rather than trust a
+     * missing anchor. */
+    nl_fi_set_tpm_available(0);
+    CHECK_STATUS(nl_store_clock_read_ex(store, "lic", &seen, &tampered),
+                 NL_E_TPM);
+    nl_fi_set_tpm_available(1);
+
+    /* An anchor above a readable primary is tampering even when the NV mark
+     * is not above it. */
+    CHECK_STATUS(nl_store_clock_write(store, "lic", 50), NL_OK);
+    CHECK_STATUS(nl_platform_anchor_write(app, "lic", 100), NL_OK);
+    CHECK_STATUS(nl_store_clock_read_ex(store, "lic", &seen, &tampered),
+                 NL_OK);
+    CHECK_INT(seen, 100);
+    CHECK_INT(tampered, 1);
+
+    /* CRL pin: a damaged local record still takes the NV/anchor maximum. */
+    CHECK_STATUS(nl_store_crl_pin_write(store, 1700000000), NL_OK);
+    CHECK_STATUS(nl_platform_anchor_write(app, "_crl", 1650000000), NL_OK);
+    CHECK_STATUS(nl_platform_write_file(crl_path, (const uint8_t *)"junk", 4u),
+                 NL_OK);
+    CHECK_STATUS(nl_store_crl_pin_read(store, &value, &found), NL_OK);
+    CHECK_INT(found, 1);
+    CHECK_INT(value, 1700000000);
+
+    /* NV only, then anchor only. */
+    nl_test_anchor_clear_local(app);
+    CHECK_STATUS(nl_store_crl_pin_read(store, &value, &found), NL_OK);
+    CHECK_INT(value, 1700000000);
+    nl_fi_tpm_nv_clear_app(app);
+    CHECK_STATUS(nl_platform_anchor_write(app, "_crl", 1600000000), NL_OK);
+    CHECK_STATUS(nl_store_crl_pin_read(store, &value, &found), NL_OK);
+    CHECK_INT(value, 1600000000);
+
+    /* A non-positive NV pin is ignored. */
+    nl_test_anchor_clear_local(app);
+    CHECK_STATUS(nl_platform_nv_anchor_write(app, "_crl", 0), NL_OK);
+    CHECK_STATUS(nl_store_crl_pin_read(store, &value, &found),
+                 NL_E_NOT_FOUND);
+
+    /* A protected record with the wrong plaintext length is ignored. */
+    {
+        uint8_t seven[7] = {1u, 2u, 3u, 4u, 5u, 6u, 7u};
+        nl_fi_tpm_nv_clear_app(app);
+        nl_test_anchor_clear_local(app);
+        fi_write_protected(crl_path, app, seven, sizeof(seven));
+        CHECK_STATUS(nl_store_crl_pin_read(store, &value, &found),
+                     NL_E_NOT_FOUND);
+    }
+
+    /* CRL pin faults. */
+    nl_fi_fail_once(NL_FI_TPM_NV_WRITE, 0);
+    CHECK_STATUS(nl_store_crl_pin_write(store, 1700000000), NL_E_TPM);
+    nl_fi_fail_once(NL_FI_TPM_NV_READ, 0);
+    CHECK_STATUS(nl_store_crl_pin_read(store, &value, &found), NL_E_TPM);
+
+    /* The table holds 12 records; the 13th is rejected. */
+    nl_fi_tpm_nv_clear_app(app);
+    for (i = 0; i < 12u; ++i) {
+        char name[16];
+        snprintf(name, sizeof(name), "r%u", (unsigned)i);
+        CHECK_STATUS(nl_platform_nv_anchor_write(app, name, 1), NL_OK);
+    }
+    CHECK_STATUS(nl_platform_nv_anchor_write(app, "overflow", 1),
+                 NL_E_BUFFER_TOO_SMALL);
+
+#if defined(__linux__)
+    /* Linux NV response-code classification: each authorization failure is
+     * independently recognised, and format-1 parameter bits are ignored. */
+    {
+        static const uint32_t auth_rcs[] = {0x8Eu, 0xA2u, 0x125u, 0x149u,
+                                            0x85u};
+        size_t k;
+        for (k = 0; k < sizeof(auth_rcs) / sizeof(auth_rcs[0]); ++k) {
+            CHECK_INT(nl_fi_tpm_nv_test_auth_error(auth_rcs[k]), 1);
+        }
+        CHECK_INT(nl_fi_tpm_nv_test_auth_error(0x98Eu), 1);
+        CHECK_INT(nl_fi_tpm_nv_test_auth_error(0x101u), 0);
+        CHECK_INT(nl_fi_tpm_nv_test_auth_error(0u), 0);
+    }
+#endif
+
+    nl_fi_reset();
+    nl_test_anchor_clear(app);
+    nl_test_remove(clock_path);
+    nl_store_close(store);
+#endif
+}
+
+#if defined(_WIN32) && defined(NODELOCK_FAULT_INJECTION)
+/* Exercise the TBS mock's command parser directly: the library only ever
+ * builds well-formed commands, so the malformed legs are covered here. */
+void test_fault_tbs_mock(void) {
+    uint8_t cmd[96];
+    uint8_t resp[64];
+    uint8_t blob[512];
+    uint8_t auth[8];
+    size_t rlen;
+    size_t n;
+    size_t off;
+    int i;
+
+    nl_fi_reset();
+    nl_fi_tbs_mock(1);
+
+    /* Schedule queue bounds. */
+    for (i = 0; i < 8; ++i) {
+        CHECK_STATUS(nl_fi_tbs_schedule_pass(), NL_OK);
+    }
+    CHECK_STATUS(nl_fi_tbs_schedule_rc(1u), NL_E_BUFFER_TOO_SMALL);
+    CHECK_STATUS(nl_fi_tbs_schedule_fail(), NL_E_BUFFER_TOO_SMALL);
+    nl_fi_tbs_mock(1);
+    CHECK_STATUS(nl_fi_tbs_schedule_raw(NULL, 1u), NL_E_INVALID_ARGUMENT);
+    CHECK_STATUS(nl_fi_tbs_schedule_raw(cmd, 1025u), NL_E_INVALID_ARGUMENT);
+    CHECK_STATUS(nl_fi_tbs_schedule_raw(cmd, 10u), NL_OK);
+    rlen = 4u; /* the queued raw response does not fit */
+    CHECK_INT(nl_fi_tbs_submit(cmd, 10u, resp, &rlen), 0);
+
+    /* Owner auth getter bounds. */
+    nl_fi_tbs_mock(1);
+    CHECK_STATUS(nl_fi_tbs_owner_auth_set("ab", 2u), NL_OK);
+    CHECK_INT(nl_fi_tbs_owner_auth(NULL, sizeof(auth)), 0);
+    CHECK_INT(nl_fi_tbs_owner_auth(auth, 1u), 0);
+    CHECK_INT(nl_fi_tbs_owner_auth(auth, 2u), 2);
+
+    /* Submit argument guards. */
+    rlen = sizeof(resp);
+    CHECK_INT(nl_fi_tbs_submit(NULL, 10u, resp, &rlen), 0);
+    CHECK_INT(nl_fi_tbs_submit(cmd, 0u, resp, &rlen), 0);
+    CHECK_INT(nl_fi_tbs_submit(cmd, 10u, NULL, &rlen), 0);
+    CHECK_INT(nl_fi_tbs_submit(cmd, 10u, resp, NULL), 0);
+
+    /* Short and unknown commands. */
+    memset(cmd, 0, sizeof(cmd));
+    fi_write_u16be(cmd, 0x8001u);
+    fi_write_u32be(cmd + 2u, 5u);
+    rlen = sizeof(resp);
+    CHECK_INT(nl_fi_tbs_submit(cmd, 5u, resp, &rlen), 1);
+    CHECK_INT(fi_read_u32be(resp + 6u), 0x1C4);
+    /* Unknown command with a well-formed owner session but an absent index
+     * is rejected as a missing handle. */
+    off = fi_tbs_cmd(cmd, 0x999u, 0x01000010u, 1);
+    CHECK_INT(fi_tbs_finish(cmd, off), off);
+    rlen = sizeof(resp);
+    CHECK_INT(nl_fi_tbs_submit(cmd, off, resp, &rlen), 1);
+    CHECK_INT(fi_read_u32be(resp + 6u), 0x08B);
+
+    /* NV_ReadPublic with a truncated index. */
+    memset(cmd, 0, sizeof(cmd));
+    fi_write_u16be(cmd, 0x8001u);
+    fi_write_u32be(cmd + 2u, 13u);
+    fi_write_u32be(cmd + 6u, 0x169u);
+    rlen = sizeof(resp);
+    CHECK_INT(nl_fi_tbs_submit(cmd, 13u, resp, &rlen), 1);
+    CHECK_INT(fi_read_u32be(resp + 6u), 0x1C4);
+
+    /* NV_DefineSpace: too short, bad session areas, bad public lengths. */
+    memset(cmd, 0, sizeof(cmd));
+    fi_write_u16be(cmd, 0x8002u);
+    fi_write_u32be(cmd + 6u, 0x12Au);
+    rlen = sizeof(resp);
+    CHECK_INT(nl_fi_tbs_submit(cmd, 10u, resp, &rlen), 1);
+    CHECK_INT(fi_read_u32be(resp + 6u), 0x1C4);
+
+    memset(cmd, 0, sizeof(cmd));
+    fi_write_u16be(cmd, 0x8002u);
+    fi_write_u32be(cmd + 6u, 0x12Au);
+    fi_write_u32be(cmd + 10u, 0x40000001u);
+    fi_write_u32be(cmd + 14u, 1u); /* session count, but no session */
+    CHECK_INT(fi_tbs_finish(cmd, 18u), 18u);
+    rlen = sizeof(resp);
+    CHECK_INT(nl_fi_tbs_submit(cmd, 18u, resp, &rlen), 1);
+    CHECK_INT(fi_read_u32be(resp + 6u), 0x1C4);
+
+    off = fi_tbs_cmd(cmd, 0x12Au, 0u, 0);
+    fi_write_u16be(cmd + 22u, 10u); /* nonce runs past the command */
+    CHECK_INT(fi_tbs_finish(cmd, 30u), 30u);
+    rlen = sizeof(resp);
+    CHECK_INT(nl_fi_tbs_submit(cmd, 30u, resp, &rlen), 1);
+    CHECK_INT(fi_read_u32be(resp + 6u), 0x1C4);
+
+    off = fi_tbs_cmd(cmd, 0x12Au, 0u, 0);
+    fi_write_u16be(cmd + 25u, 10u); /* HMAC runs past the command */
+    CHECK_INT(fi_tbs_finish(cmd, 27u), 27u);
+    rlen = sizeof(resp);
+    CHECK_INT(nl_fi_tbs_submit(cmd, 27u, resp, &rlen), 1);
+    CHECK_INT(fi_read_u32be(resp + 6u), 0x1C4);
+
+    off = fi_tbs_cmd(cmd, 0x12Au, 0u, 0);
+    fi_write_u16be(cmd + off, 100u); /* authValue len past the command */
+    off += 2u;
+    CHECK_INT(fi_tbs_finish(cmd, off), off);
+    rlen = sizeof(resp);
+    CHECK_INT(nl_fi_tbs_submit(cmd, off, resp, &rlen), 1);
+    CHECK_INT(fi_read_u32be(resp + 6u), 0x1C4);
+
+    off = fi_tbs_cmd(cmd, 0x12Au, 0u, 0);
+    fi_write_u16be(cmd + off, 0u); /* authValue */
+    off += 2u;
+    fi_write_u16be(cmd + off, 10u); /* public area too short */
+    off += 2u;
+    CHECK_INT(fi_tbs_finish(cmd, off), off);
+    rlen = sizeof(resp);
+    CHECK_INT(nl_fi_tbs_submit(cmd, off, resp, &rlen), 1);
+    CHECK_INT(fi_read_u32be(resp + 6u), 0x1C4);
+
+    off = fi_tbs_cmd(cmd, 0x12Au, 0u, 0);
+    fi_write_u16be(cmd + off, 0u);
+    off += 2u;
+    fi_write_u16be(cmd + off, 100u); /* public area past the command */
+    off += 2u;
+    CHECK_INT(fi_tbs_finish(cmd, off), off);
+    rlen = sizeof(resp);
+    CHECK_INT(nl_fi_tbs_submit(cmd, off, resp, &rlen), 1);
+    CHECK_INT(fi_read_u32be(resp + 6u), 0x1C4);
+
+    /* Two valid definitions; the second index scans past the first. */
+    for (i = 0; i < 2; ++i) {
+        uint32_t index = 0x01000010u + (uint32_t)i;
+        off = fi_tbs_cmd(cmd, 0x12Au, 0u, 0);
+        fi_write_u16be(cmd + off, 0u);
+        off += 2u;
+        fi_write_u16be(cmd + off, 14u);
+        off += 2u;
+        fi_write_u32be(cmd + off, index);
+        fi_write_u16be(cmd + off + 4u, 0x000Bu);
+        fi_write_u32be(cmd + off + 6u, 0x02060006u);
+        fi_write_u16be(cmd + off + 10u, 0u);
+        fi_write_u16be(cmd + off + 12u, 512u);
+        off += 14u;
+        CHECK_INT(fi_tbs_finish(cmd, off), off);
+        rlen = sizeof(resp);
+        CHECK_INT(nl_fi_tbs_submit(cmd, off, resp, &rlen), 1);
+        CHECK_INT(fi_read_u32be(resp + 6u), 0);
+    }
+    /* Defining an existing index reports NV_DEFINED. */
+    off = fi_tbs_cmd(cmd, 0x12Au, 0u, 0);
+    fi_write_u16be(cmd + off, 0u);
+    off += 2u;
+    fi_write_u16be(cmd + off, 14u);
+    off += 2u;
+    fi_write_u32be(cmd + off, 0x01000010u);
+    fi_write_u16be(cmd + off + 4u, 0x000Bu);
+    fi_write_u32be(cmd + off + 6u, 0x02060006u);
+    fi_write_u16be(cmd + off + 10u, 0u);
+    fi_write_u16be(cmd + off + 12u, 512u);
+    off += 14u;
+    CHECK_INT(fi_tbs_finish(cmd, off), off);
+    rlen = sizeof(resp);
+    CHECK_INT(nl_fi_tbs_submit(cmd, off, resp, &rlen), 1);
+    CHECK_INT(fi_read_u32be(resp + 6u), 0x14C);
+
+    /* Reads and writes for an absent index, and out-of-range reads. */
+    off = fi_tbs_cmd(cmd, 0x14Eu, 0x01000099u, 1);
+    fi_write_u16be(cmd + off, 8u);
+    fi_write_u16be(cmd + off + 2u, 0u);
+    off += 4u;
+    CHECK_INT(fi_tbs_finish(cmd, off), off);
+    rlen = sizeof(resp);
+    CHECK_INT(nl_fi_tbs_submit(cmd, off, resp, &rlen), 1);
+    CHECK_INT(fi_read_u32be(resp + 6u), 0x08B);
+
+    off = fi_tbs_cmd(cmd, 0x137u, 0x01000099u, 1);
+    fi_write_u16be(cmd + off, 1u);
+    off += 2u;
+    cmd[off++] = 0xAAu;
+    fi_write_u16be(cmd + off, 0u);
+    off += 2u;
+    CHECK_INT(fi_tbs_finish(cmd, off), off);
+    rlen = sizeof(resp);
+    CHECK_INT(nl_fi_tbs_submit(cmd, off, resp, &rlen), 1);
+    CHECK_INT(fi_read_u32be(resp + 6u), 0x08B);
+
+    off = fi_tbs_cmd(cmd, 0x14Eu, 0x01000010u, 1);
+    fi_write_u16be(cmd + off, 8u);
+    fi_write_u16be(cmd + off + 2u, 600u);
+    off += 4u;
+    CHECK_INT(fi_tbs_finish(cmd, off), off);
+    rlen = sizeof(resp);
+    CHECK_INT(nl_fi_tbs_submit(cmd, off, resp, &rlen), 1);
+    CHECK_INT(fi_read_u32be(resp + 6u), 0x14E);
+
+    off = fi_tbs_cmd(cmd, 0x137u, 0x01000010u, 1);
+    CHECK_INT(fi_tbs_finish(cmd, off), off);
+    rlen = sizeof(resp);
+    CHECK_INT(nl_fi_tbs_submit(cmd, off, resp, &rlen), 1);
+    CHECK_INT(fi_read_u32be(resp + 6u), 0x1C4);
+
+    off = fi_tbs_cmd(cmd, 0x14Eu, 0x01000010u, 1);
+    CHECK_INT(fi_tbs_finish(cmd, off), off);
+    rlen = sizeof(resp);
+    CHECK_INT(nl_fi_tbs_submit(cmd, off, resp, &rlen), 1);
+    CHECK_INT(fi_read_u32be(resp + 6u), 0x1C4);
+
+    /* Undefine the defined index. */
+    off = fi_tbs_cmd(cmd, 0x122u, 0x01000010u, 1);
+    CHECK_INT(fi_tbs_finish(cmd, off), off);
+    rlen = sizeof(resp);
+    CHECK_INT(nl_fi_tbs_submit(cmd, off, resp, &rlen), 1);
+    CHECK_INT(fi_read_u32be(resp + 6u), 0);
+
+    /* A full slot table rejects the ninth index. */
+    nl_fi_tbs_mock(1);
+    for (i = 0; i < 8; ++i) {
+        char name[16];
+        snprintf(name, sizeof(name), "tbs-seed-%d", i);
+        CHECK_STATUS(nl_fi_tbs_nv_seed(name, blob, 1u), NL_OK);
+    }
+    CHECK_STATUS(nl_fi_tbs_nv_seed("tbs-seed-full", blob, 1u),
+                 NL_E_NO_MEMORY);
+
+    /* Seed argument guards. */
+    nl_fi_tbs_mock(1);
+    CHECK_STATUS(nl_fi_tbs_nv_seed(NULL, blob, 1u), NL_E_INVALID_ARGUMENT);
+    CHECK_STATUS(nl_fi_tbs_nv_seed("x", NULL, 1u), NL_E_INVALID_ARGUMENT);
+    CHECK_STATUS(nl_fi_tbs_nv_seed("x", blob,
+                                   NL_PLATFORM_NV_BLOB_SIZE + 1u),
+                 NL_E_INVALID_ARGUMENT);
+
+    nl_fi_reset();
+}
+#else
+void test_fault_tbs_mock(void) {}
+#endif
 
 void test_fault_machine(void) {
 #ifdef NODELOCK_FAULT_INJECTION

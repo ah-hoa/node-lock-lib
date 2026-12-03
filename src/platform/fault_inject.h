@@ -35,6 +35,8 @@ typedef enum nl_fi_op {
     NL_FI_TPM_EK,
     NL_FI_TPM_SEAL,
     NL_FI_TPM_UNSEAL,
+    NL_FI_TPM_NV_READ,
+    NL_FI_TPM_NV_WRITE,
     NL_FI_SNPRINTF,
     NL_FI_SNPRINTF_TRUNC,
     NL_FI_READ_ZERO,
@@ -130,9 +132,31 @@ int nl_fi_tpm_seal_fake(const uint8_t *data, size_t len, uint8_t **out,
 int nl_fi_tpm_unseal_fake(const uint8_t *data, size_t len, uint8_t **out,
                           size_t *out_len);
 
+/* In-memory TPM NV index used when the TPM probe is forced to 1.  The blob is
+ * passed through unchanged: the shared table format lives in nv_anchor.c, so
+ * tests exercise the same encode/decode path as a real TPM. */
+int nl_fi_tpm_nv_read_fake(const char *app_name, uint8_t *out, size_t cap,
+                           size_t *out_len, int *found);
+int nl_fi_tpm_nv_write_fake(const char *app_name, const uint8_t *data,
+                            size_t len);
+int nl_fi_tpm_nv_reset_fake(const char *app_name);
+/* Replace an app's raw NV blob without going through the write hook.  Used to
+ * feed malformed tables to the decoder. */
+int nl_fi_tpm_nv_set(const char *app_name, const void *data, size_t len);
+/* Drop one app's fake NV state (or every app's) without touching fault rules.
+ * Tests that simulate deletion of *local* state must not call this. */
+void nl_fi_tpm_nv_clear_app(const char *app_name);
+void nl_fi_tpm_nv_clear_all(void);
+
 #if defined(__linux__)
 /* Direct access to the Linux small-file reader's real-file trimming path. */
 int nl_fi_linux_read_small(const char *path, char *out, size_t cap);
+
+/* Classify a TPM NV response code with the Linux backend's auth-error helper. */
+int nl_fi_tpm_nv_test_auth_error(uint32_t rc);
+
+/* Define an NV index whose data size is not the anchor blob size. */
+int nl_fi_tpm_nv_seed_wrong_size(const char *app_name);
 #endif
 
 #if defined(_WIN32)
@@ -172,6 +196,35 @@ int nl_fi_win_ncrypt_decrypt_lookup(const uint8_t **data, size_t *len);
 int nl_fi_tpm_test_header_ok(const void *in, size_t len, size_t *payload_len);
 void nl_fi_tpm_test_wide(const char *in, void *out, size_t out_cap);
 int nl_fi_tpm_test_kind(const void *buf, size_t size, char *out, size_t out_cap);
+
+/* --- Windows TBS raw-command seam ------------------------------------ */
+
+/* Route the raw TPM 2.0 NV path through the in-memory TBS mock instead of
+ * Tbsip_Submit_Command/Tbsi_Context_Create.  While enabled the TPM NV entry
+ * points use the raw command layer even if the availability probe is forced
+ * to the fake backend.  nl_fi_reset() disables the mock and drops its state. */
+void nl_fi_tbs_mock(int enabled);
+int nl_fi_tbs_mock_enabled(void);
+
+/* Used by nl_tbs_call(): return 1 after writing a response (and updating
+ * *resp_len), 0 to simulate a TBS transport failure. */
+int nl_fi_tbs_submit(const void *cmd, size_t cmd_len, void *resp,
+                     size_t *resp_len);
+
+/* Make the next `count` submits fail at the TBS layer (count < 0: all). */
+void nl_fi_tbs_fail(int count);
+/* Script the next submits, in order: pass one through to the emulated NV
+ * index, answer with a bare TPM response code, return raw bytes verbatim
+ * (for malformed envelopes/public areas), or fail at the TBS layer. */
+int nl_fi_tbs_schedule_pass(void);
+int nl_fi_tbs_schedule_rc(uint32_t rc);
+int nl_fi_tbs_schedule_raw(const void *data, size_t len);
+int nl_fi_tbs_schedule_fail(void);
+/* Owner authorization reported to the raw path; empty by default. */
+int nl_fi_tbs_owner_auth_set(const void *data, size_t len);
+uint16_t nl_fi_tbs_owner_auth(uint8_t *out, size_t cap);
+/* Seed the emulated NV index for `app_name` without a define/write cycle. */
+int nl_fi_tbs_nv_seed(const char *app_name, const void *data, size_t len);
 #endif /* _WIN32 */
 
 #ifdef __cplusplus

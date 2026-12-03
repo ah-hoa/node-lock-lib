@@ -250,14 +250,54 @@ static nl_status nl_clock_read_primary(nl_store *store, const char *license_id,
     return NL_OK;
 }
 
+static int64_t nl_max_i64(int64_t a, int64_t b) { return a > b ? a : b; }
+
+/* Reads one NV anchor.  NL_E_UNSUPPORTED means "this build or machine has no
+ * NV anchor", which is not an error; every other status must reach the caller
+ * so it can fail closed. */
+static nl_status nl_store_nv_read(const nl_store *store,
+                                  const char *record_name, int64_t *value,
+                                  int *have) {
+    nl_status st;
+
+    *value = 0;
+    *have = 0;
+    st = nl_platform_nv_anchor_read(store->app_name, record_name, value,
+                                    have);
+    /* A missing backend (no TPM / TPM support not compiled in) means "no NV
+     * anchor"; any other error is a hard failure.  A confirmed miss is
+     * reported as NL_OK with *have == 0 by the platform layer. */
+    if (st == NL_E_UNSUPPORTED) {
+        *value = 0;
+        *have = 0;
+        return NL_OK;
+    }
+    return st;
+}
+
+static nl_status nl_store_nv_write(const nl_store *store,
+                                   const char *record_name, int64_t value) {
+    nl_status st = nl_platform_nv_anchor_write(store->app_name, record_name,
+                                               value);
+    if (st == NL_E_UNSUPPORTED) {
+        return NL_OK;
+    }
+    return st;
+}
+
 nl_status nl_store_clock_read_ex(nl_store *store, const char *license_id,
                                  int64_t *last_seen, int *tampered) {
     int64_t primary = 0;
     int64_t anchor = 0;
+    int64_t nv = 0;
+    int64_t highest = 0;
     int have_primary = 0;
     int have_anchor = 0;
+    int have_nv = 0;
+    int have_any = 0;
     nl_status st;
     nl_status anchor_st;
+    nl_status nv_st;
 
     if (store == NULL || license_id == NULL || last_seen == NULL) {
         return NL_E_INVALID_ARGUMENT;
@@ -270,13 +310,21 @@ nl_status nl_store_clock_read_ex(nl_store *store, const char *license_id,
     st = nl_clock_read_primary(store, license_id, &primary, &have_primary);
     anchor_st = nl_platform_anchor_read(store->app_name, license_id, &anchor,
                                         &have_anchor);
+    nv_st = nl_store_nv_read(store, license_id, &nv, &have_nv);
 
     if (st != NL_OK && st != NL_E_NOT_FOUND) {
         /* The primary record exists but is damaged or fails
-         * authentication: fall back to the anchor so a rollback cannot
-         * benefit from the damage, and report the inconsistency. */
-        if (have_anchor) {
-            *last_seen = anchor;
+         * authentication: fall back to the surviving high-water source so a
+         * rollback cannot benefit from the damage, and report it. */
+        if (nv_st != NL_OK) {
+            return nv_st;
+        }
+        if (have_anchor || have_nv) {
+            highest = have_nv ? nv : anchor;
+            if (have_nv && have_anchor) {
+                highest = nl_max_i64(highest, anchor);
+            }
+            *last_seen = highest;
             if (tampered != NULL) {
                 *tampered = 1;
             }
@@ -285,34 +333,41 @@ nl_status nl_store_clock_read_ex(nl_store *store, const char *license_id,
         return st;
     }
 
-    /* A readable primary record cannot make an unreadable anchor safe to
-     * ignore: the anchor may hold a newer high-water mark.  Treat only a
-     * confirmed missing anchor as an empty first-run state. */
+    /* A readable primary record cannot make an unreadable anchor or NV table
+     * safe to ignore: either may hold a newer high-water mark.  Treat only a
+     * confirmed missing source as an empty first-run state. */
     if (anchor_st != NL_OK && anchor_st != NL_E_NOT_FOUND) {
         return anchor_st;
     }
+    if (nv_st != NL_OK) {
+        return nv_st;
+    }
 
-    if (have_primary && have_anchor && anchor > primary) {
-        /* The primary record is lower than the anchor: the store was
-         * rolled back (writes go to the primary record first), so the
-         * higher anchor value wins and the inconsistency is reported. */
-        *last_seen = anchor;
+    if (have_primary) {
+        highest = primary;
+        have_any = 1;
+    }
+    if (have_anchor && (!have_any || anchor > highest)) {
+        highest = anchor;
+        have_any = 1;
+    }
+    if (have_nv && (!have_any || nv > highest)) {
+        highest = nv;
+        have_any = 1;
+    }
+    if (!have_any) {
+        return NL_E_NOT_FOUND;
+    }
+    *last_seen = highest;
+    if (have_primary &&
+        ((have_anchor && anchor > primary) || (have_nv && nv > primary))) {
+        /* The primary record is lower than a surviving anchor: the store was
+         * rolled back (writes go to the primary record first). */
         if (tampered != NULL) {
             *tampered = 1;
         }
-        return NL_OK;
     }
-    if (have_primary) {
-        *last_seen = primary;
-        return NL_OK;
-    }
-    if (have_anchor) {
-        /* The primary record is simply absent (fresh install or a wiped
-         * store directory); the anchor still bounds the clock. */
-        *last_seen = anchor;
-        return NL_OK;
-    }
-    return anchor_st != NL_OK ? anchor_st : NL_E_NOT_FOUND;
+    return NL_OK;
 }
 
 nl_status nl_store_clock_read(nl_store *store, const char *license_id,
@@ -370,7 +425,7 @@ nl_status nl_store_clock_write(nl_store *store, const char *license_id,
     if (st != NL_OK) {
         return NL_E_IO;
     }
-    return NL_OK;
+    return nl_store_nv_write(store, license_id, last_seen);
 }
 
 nl_status nl_store_clock_clear(nl_store *store) {
@@ -421,9 +476,13 @@ nl_status nl_store_crl_pin_read(nl_store *store, int64_t *issued_at,
     size_t plain_len = 0;
     int64_t primary = 0;
     int64_t anchor = 0;
+    int64_t nv = 0;
     int have_primary = 0;
     int have_anchor = 0;
+    int have_nv = 0;
+    int have_any = 0;
     nl_status st;
+    nl_status nv_st;
     size_t protected_len;
 
     if (store == NULL || issued_at == NULL || found == NULL) {
@@ -465,11 +524,31 @@ nl_status nl_store_crl_pin_read(nl_store *store, int64_t *issued_at,
         have_anchor = 0;
     }
 
-    if (!have_primary && !have_anchor) {
+    /* The TPM NV anchor survives deletion of both local sources. */
+    nv_st = nl_store_nv_read(store, "_crl", &nv, &have_nv);
+    if (nv_st != NL_OK) {
+        return nv_st;
+    }
+    if (have_nv && nv <= 0) {
+        have_nv = 0;
+    }
+
+    if (have_primary) {
+        *issued_at = primary;
+        have_any = 1;
+    }
+    if (have_anchor && (!have_any || anchor > *issued_at)) {
+        *issued_at = anchor;
+        have_any = 1;
+    }
+    if (have_nv && (!have_any || nv > *issued_at)) {
+        *issued_at = nv;
+        have_any = 1;
+    }
+    if (!have_any) {
         return NL_E_NOT_FOUND;
     }
     /* Take the highest source: a rolled-back store never lowers the pin. */
-    *issued_at = (have_primary && primary >= anchor) ? primary : anchor;
     *found = 1;
     return NL_OK;
 }
@@ -521,5 +600,5 @@ nl_status nl_store_crl_pin_write(nl_store *store, int64_t issued_at) {
         NL_OK) {
         return NL_E_IO;
     }
-    return NL_OK;
+    return nl_store_nv_write(store, "_crl", issued_at);
 }

@@ -101,21 +101,23 @@ Measured with Clang 20.1.2 on Ubuntu 24.04 (Monocypher backend), NodeLock
 | `src/core/base64.c` | 22 | 0 | 100.00% | 100.00% | 100.00% |
 | `src/core/crl.c` | 40 | 3 | 92.50% | 89.42% | 88.61% |
 | `src/core/fingerprint.c` | 36 | 5 | 86.11% | 93.60% | 92.00% |
-| `src/core/key.c` | 24 | 1 | 95.83% | 88.78% | 90.00% |
-| `src/core/license.c` | 109 | 15 | 86.24% | 90.63% | 89.60% |
+| `src/core/key.c` | 22 | 1 | 95.45% | 89.42% | 90.57% |
+| `src/core/license.c` | 105 | 15 | 85.71% | 91.02% | 90.17% |
 | `src/core/node.c` | 68 | 0 | 100.00% | 92.16% | 93.38% |
-| `src/core/sign.c` | 67 | 2 | 97.01% | 87.75% | 88.59% |
-| `src/core/store.c` | 57 | 13 | 77.19% | 87.88% | 82.84% |
+| `src/core/sign.c` | 67 | 2 | 97.01% | 88.25% | 89.26% |
+| `src/core/store.c` | 81 | 18 | 77.78% | 88.66% | 84.81% |
 | `src/core/tlv.c` | 6 | 0 | 100.00% | 100.00% | 100.00% |
-| `src/core/util.c` | 79 | 4 | 94.94% | 95.54% | 95.80% |
-| `src/crypto/crypto_monocypher.c` | 5 | 0 | 100.00% | 93.48% | 86.36% |
-| `src/platform/fault_inject.c` | 40 | 0 | 100.00% | 96.43% | 92.00% |
-| `src/platform/platform_linux.c` | 108 | 7 | 93.52% | 94.37% | 92.09% |
-| `src/platform/tpm_linux.c` | 22 | 12 | 45.45% | 88.06% | 70.27% |
-| **TOTAL** | **683** | **62** | **90.92%** | **91.79%** | **90.20%** |
+| `src/core/util.c` | 60 | 3 | 95.00% | 95.30% | 95.56% |
+| `src/crypto/crypto_monocypher.c` | 5 | 0 | 100.00% | 95.62% | 93.48% |
+| `src/platform/fault_inject.c` | 52 | 1 | 98.08% | 95.04% | 90.59% |
+| `src/platform/nv_anchor.c` | 14 | 0 | 100.00% | 96.97% | 96.77% |
+| `src/platform/platform_linux.c` | 110 | 7 | 93.64% | 94.46% | 92.17% |
+| `src/platform/tpm_linux.c` | 39 | 12 | 69.23% | 86.40% | 70.59% |
+| `src/tools/password.c` | 9 | 0 | 100.00% | 100.00% | 100.00% |
+| **TOTAL** | **736** | **67** | **90.90%** | **91.77%** | **90.03%** |
 
-The MC/DC gate is 90% (`MCDC_MIN=90` in CI); the measured total is 90.92%
-with 62 missed conditions out of 683, i.e. a margin of six conditions.
+The MC/DC gate is 90% (`MCDC_MIN=90` in CI); the measured total is 90.90%
+with 67 missed conditions out of 736, i.e. a margin of six conditions.
 
 Notes:
 
@@ -168,21 +170,23 @@ Measured on a Windows 11 host (Clang 19.1.5, Debug, fault injection on,
 | Scope | MC/DC conditions | Missed | MC/DC |
 | --- | ---: | ---: | ---: |
 | `src/platform/platform_windows.c` | 81 | 7 | 91.36% |
-| `src/platform/tpm_windows.c` | 41 | 0 | 100.00% |
-| All `src/` | 683 | 60 | 91.22% |
+| `src/platform/tpm_windows.c` | 77 | 3 | 96.10% |
+| All `src/` | 802 | 67 | 91.65% |
 
 The Windows-only platform sources are driven deterministically by the
 fault-injection seams (`nl_fi_set_tpm_available`, `NL_FI_TPM_EK`, the
-registry/SMBIOS overrides, and the CNG mocks), so the numbers do not depend on
-whether the host or the GitHub runner has a TPM. `scripts/coverage-clang.ps1
--MinMcdc 90` gates the job at the same 90% bar as Linux; the CI job runs with
-that flag. `platform_windows.c` retains seven defensive conditions in the
-DPAPI, registry and anchor guards (the DPAPI path is not reachable in a
-mandatory-TPM build); the rest of the Windows-only code is covered.
+registry/SMBIOS overrides, the TBS raw-command mock and the CNG mocks), so the
+numbers do not depend on whether the host or the GitHub runner has a TPM.
+`scripts/coverage-clang.ps1 -MinMcdc 90` gates the job at the same 90% bar as
+Linux; the CI job runs with that flag. `platform_windows.c` retains seven
+defensive conditions in the DPAPI, registry and anchor guards (the DPAPI path
+is not reachable in a mandatory-TPM build); `tpm_windows.c` has three
+defensive TBS response-envelope legs. The rest of the Windows-only code is
+covered.
 
 ## Remaining gaps
 
-The 62 missed conditions (per `scripts/gap-lines.sh` over the per-decision
+The 67 missed conditions (per `scripts/gap-lines.sh` over the per-decision
 report) fall into the groups below. None of them is reachable from the
 public API on the coverage host; they are defensive guards for inputs that
 internal callers can never produce, host-gated conditions, or TPM error legs a
@@ -202,10 +206,10 @@ API.
 | `src/core/sign.c:341` | `nl_validate_terms` argument guard (callers validate both arguments) |
 | `src/core/store.c:34` | `nl_join_path` argument guard (3 legs) |
 | `src/core/store.c:43` | `nl_join_path` trailing-separator check (callers always pass a clean directory) |
-| `src/core/store.c:134` | `nl_clock_encode` argument guard (3 legs) |
-| `src/core/store.c:159` | `nl_clock_decode` argument guard (`buf`/`len` legs) |
-| `src/core/store.c:173` | `nl_clock_decode` `expected_id == NULL` leg |
-| `src/core/store.c:373` | `nl_crl_pin_decode` `buf == NULL` leg (`len != 8` is covered) |
+| `src/core/store.c:160` | `nl_clock_encode` argument guard (3 legs) |
+| `src/core/store.c:185` | `nl_clock_decode` argument guard (`buf`/`len` legs) |
+| `src/core/store.c:199` | `nl_clock_decode` `expected_id == NULL` leg |
+| `src/core/store.c:461` | `nl_crl_pin_decode` `buf == NULL` leg (`len != 8` is covered) |
 | `src/core/crl.c:155` | `nl_crl_text_split` argument guard (3 legs) |
 | `src/core/fingerprint.c:18` | `nl_machine_add_part` name/value guard (static helper; `nl_fp_match` rejects `part_count == 0` up front) |
 | `src/platform/platform_linux.c:255` | DMI path trim `len == 0` leg (`len >= sizeof(tmp)` is covered) |
@@ -272,6 +276,19 @@ API.
 - `src/platform/tpm_linux.c:392` — the `unsealed != NULL` leg cannot be false
   when `rc == TSS2_RC_SUCCESS`: ESYS returns a non-NULL buffer on success, so
   the two conditions never vary independently.
+- `src/platform/tpm_linux.c:265` — the seal input-length guard's `len == 0`
+  leg is not paired: the public tests exercise the oversized `len` leg and the
+  NULL-pointer guard, but no caller asks to seal an empty payload.
+- `src/core/store.c:339` and `src/core/store.c:520` — the anchor-status guards
+  test `st != NL_OK && st != NL_E_NOT_FOUND`, but `nl_platform_anchor_read`
+  reports a missing anchor as `NL_OK` with `*found == 0`, so the
+  `NL_E_NOT_FOUND` leg is defensive and never varies. The guard still fails
+  closed for a real backend error.
+- `src/core/store.c:362` — the five-condition tamper check
+  (`have_primary && ((have_anchor && anchor > primary) || (have_nv && nv > primary))`)
+  is missing one independent pair: the test vectors that would isolate
+  `have_primary` are contradictory with a damaged primary already rejected
+  before the check.
 
 ### 3. The `NL_SNPRINTF` fault-injection hook
 

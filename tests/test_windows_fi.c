@@ -63,6 +63,30 @@ static void fi_make_dir_path(char *out, size_t cap, const char *tag) {
              (unsigned long)GetCurrentProcessId());
 }
 
+static void tbs_put16(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)(v >> 8);
+    p[1] = (uint8_t)(v & 0xFFu);
+}
+
+static void tbs_put32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v >> 24);
+    p[1] = (uint8_t)((v >> 16) & 0xFFu);
+    p[2] = (uint8_t)((v >> 8) & 0xFFu);
+    p[3] = (uint8_t)(v & 0xFFu);
+}
+
+/* Build a TPM response envelope: tag | size | rc | body. */
+static size_t tbs_resp(uint8_t *out, uint16_t tag, uint32_t rc,
+                       const uint8_t *body, size_t body_len) {
+    tbs_put16(out, tag);
+    tbs_put32(out + 2u, (uint32_t)(10u + body_len));
+    tbs_put32(out + 6u, rc);
+    if (body_len != 0) {
+        memcpy(out + 10u, body, body_len);
+    }
+    return 10u + body_len;
+}
+
 static void fi_remove_tree(const char *path, const char *app) {
     char child[MAX_PATH];
     if (app != NULL) {
@@ -946,9 +970,358 @@ void test_windows_fi_tpm(void) {
 #endif /* NODELOCK_TPM */
 }
 
+/* Drive the raw TPM 2.0 NV path through the TBS mock.  This exercises the
+ * command builders and response validation that a real TPM would answer,
+ * without needing one: the mock emulates one NV index per app. */
+void test_windows_fi_tbs_nv(void) {
+#if defined(NODELOCK_TPM)
+    uint8_t data[NL_PLATFORM_NV_BLOB_SIZE];
+    uint8_t out[NL_PLATFORM_NV_BLOB_SIZE];
+    uint8_t raw[600];
+    uint8_t body[600];
+    size_t len = 0;
+    size_t raw_len;
+    int found = 0;
+    size_t i;
+    const char *app = "fi-tbs-nv";
+
+    for (i = 0; i < sizeof(data); ++i) {
+        data[i] = (uint8_t)(i * 7u + 3u);
+    }
+
+    nl_fi_reset();
+    nl_fi_tbs_mock(1);
+
+    /* Argument guards on the platform entry points. */
+    CHECK_STATUS(nl_platform_nv_blob_read(NULL, out, sizeof(out), &len,
+                                          &found),
+                 NL_E_INVALID_ARGUMENT);
+    CHECK_STATUS(nl_platform_nv_blob_read(app, NULL, sizeof(out), &len,
+                                          &found),
+                 NL_E_INVALID_ARGUMENT);
+    CHECK_STATUS(nl_platform_nv_blob_read(app, out,
+                                          NL_PLATFORM_NV_BLOB_SIZE - 1u,
+                                          &len, &found),
+                 NL_E_INVALID_ARGUMENT);
+    CHECK_STATUS(nl_platform_nv_blob_read(app, out, sizeof(out), NULL,
+                                          &found),
+                 NL_E_INVALID_ARGUMENT);
+    CHECK_STATUS(nl_platform_nv_blob_read(app, out, sizeof(out), &len, NULL),
+                 NL_E_INVALID_ARGUMENT);
+    CHECK_STATUS(nl_platform_nv_blob_write(NULL, data, sizeof(data)),
+                 NL_E_INVALID_ARGUMENT);
+    CHECK_STATUS(nl_platform_nv_blob_write(app, NULL, sizeof(data)),
+                 NL_E_INVALID_ARGUMENT);
+    CHECK_STATUS(nl_platform_nv_blob_write(app, data,
+                                           NL_PLATFORM_NV_BLOB_SIZE - 1u),
+                 NL_E_INVALID_ARGUMENT);
+    CHECK_STATUS(nl_platform_nv_blob_reset(NULL), NL_E_INVALID_ARGUMENT);
+
+    /* Owner authorization is fed into the password session. */
+    CHECK_STATUS(nl_fi_tbs_owner_auth_set(NULL, 1), NL_E_INVALID_ARGUMENT);
+    CHECK_STATUS(nl_fi_tbs_owner_auth_set("owner", 64u + 1u),
+                 NL_E_INVALID_ARGUMENT);
+    CHECK_STATUS(nl_fi_tbs_owner_auth_set("owner", 5u), NL_OK);
+
+    /* A missing index is a clean miss. */
+    CHECK_STATUS(nl_platform_nv_blob_read(app, out, sizeof(out), &len, &found),
+                 NL_OK);
+    CHECK_INT(found, 0);
+    CHECK_INT(len, 0);
+
+    /* First write defines the index, then writes the blob. */
+    CHECK_STATUS(nl_platform_nv_blob_write(app, data, sizeof(data)), NL_OK);
+    CHECK_STATUS(nl_platform_nv_blob_read(app, out, sizeof(out), &len, &found),
+                 NL_OK);
+    CHECK_INT(found, 1);
+    CHECK_INT(len, NL_PLATFORM_NV_BLOB_SIZE);
+    CHECK(memcmp(out, data, sizeof(data)) == 0);
+
+    /* A second write reuses the existing index. */
+    data[0] ^= 0xFFu;
+    CHECK_STATUS(nl_platform_nv_blob_write(app, data, sizeof(data)), NL_OK);
+    CHECK_STATUS(nl_platform_nv_blob_read(app, out, sizeof(out), &len, &found),
+                 NL_OK);
+    CHECK_INT(found, 1);
+    CHECK(memcmp(out, data, sizeof(data)) == 0);
+
+    /* An index created with a different size is rejected, not truncated. */
+    nl_fi_tbs_mock(1);
+    CHECK_STATUS(nl_fi_tbs_nv_seed("fi-tbs-small", data, 32u), NL_OK);
+    CHECK_STATUS(nl_platform_nv_blob_read("fi-tbs-small", out, sizeof(out),
+                                          &len, &found),
+                 NL_E_TPM);
+    CHECK_STATUS(nl_platform_nv_blob_write("fi-tbs-small", data, sizeof(data)),
+                 NL_E_TPM);
+    CHECK_STATUS(nl_platform_nv_blob_reset("fi-tbs-small"), NL_OK);
+
+    /* TBS transport failures are reported as "no NV anchor". */
+    nl_fi_tbs_mock(1);
+    nl_fi_tbs_fail(1);
+    CHECK_STATUS(nl_platform_nv_blob_read(app, out, sizeof(out), &len, &found),
+                 NL_E_UNSUPPORTED);
+    nl_fi_tbs_fail(1);
+    CHECK_STATUS(nl_platform_nv_blob_write(app, data, sizeof(data)),
+                 NL_E_UNSUPPORTED);
+    nl_fi_tbs_fail(1);
+    CHECK_STATUS(nl_platform_nv_blob_reset(app), NL_E_UNSUPPORTED);
+
+    /* Read-public error mapping. */
+    nl_fi_tbs_mock(1);
+    CHECK_STATUS(nl_fi_tbs_schedule_rc(0x8Eu), NL_OK); /* AUTH_FAIL */
+    CHECK_STATUS(nl_platform_nv_blob_read(app, out, sizeof(out), &len, &found),
+                 NL_E_UNSUPPORTED);
+    /* Every authorization error code maps to "no NV anchor". */
+    {
+        static const uint32_t auth_rcs[] = {0x8Eu, 0xA2u, 0x125u, 0x149u,
+                                            0x85u};
+        size_t k;
+        for (k = 0; k < sizeof(auth_rcs) / sizeof(auth_rcs[0]); ++k) {
+            nl_fi_tbs_mock(1);
+            CHECK_STATUS(nl_fi_tbs_schedule_rc(auth_rcs[k]), NL_OK);
+            CHECK_STATUS(nl_platform_nv_blob_read(app, out, sizeof(out), &len,
+                                                  &found),
+                         NL_E_UNSUPPORTED);
+        }
+    }
+    nl_fi_tbs_mock(1);
+    CHECK_STATUS(nl_fi_tbs_schedule_rc(0x101u), NL_OK);
+    CHECK_STATUS(nl_platform_nv_blob_read(app, out, sizeof(out), &len, &found),
+                 NL_E_TPM);
+    nl_fi_tbs_mock(1);
+    raw_len = tbs_resp(raw, 0x8001u, 0, NULL, 0); /* 10 bytes: too short */
+    CHECK_STATUS(nl_fi_tbs_schedule_raw(raw, raw_len), NL_OK);
+    CHECK_STATUS(nl_platform_nv_blob_read(app, out, sizeof(out), &len, &found),
+                 NL_E_UNSUPPORTED);
+    nl_fi_tbs_mock(1);
+    CHECK_STATUS(nl_fi_tbs_schedule_fail(), NL_OK);
+    CHECK_STATUS(nl_platform_nv_blob_write(app, data, sizeof(data)),
+                 NL_E_UNSUPPORTED);
+    nl_fi_tbs_mock(1);
+    CHECK_STATUS(nl_fi_tbs_schedule_rc(0x101u), NL_OK);
+    CHECK_STATUS(nl_platform_nv_blob_reset(app), NL_E_TPM);
+
+    /* Envelope validation: bad declared size, wrong tag, and a malformed
+     * error tag all collapse to NL_TBS_BAD. */
+    nl_fi_tbs_mock(1);
+    raw_len = tbs_resp(raw, 0x8001u, 0, NULL, 0);
+    tbs_put32(raw + 2u, 8u); /* declared < header */
+    CHECK_STATUS(nl_fi_tbs_schedule_raw(raw, raw_len), NL_OK);
+    CHECK_STATUS(nl_platform_nv_blob_read(app, out, sizeof(out), &len, &found),
+                 NL_E_UNSUPPORTED);
+    nl_fi_tbs_mock(1);
+    raw_len = tbs_resp(raw, 0x8001u, 0, NULL, 0);
+    tbs_put32(raw + 2u, 4096u); /* declared > actual */
+    CHECK_STATUS(nl_fi_tbs_schedule_raw(raw, raw_len), NL_OK);
+    CHECK_STATUS(nl_platform_nv_blob_read(app, out, sizeof(out), &len, &found),
+                 NL_E_UNSUPPORTED);
+    nl_fi_tbs_mock(1);
+    raw_len = tbs_resp(raw, 0x8002u, 0, NULL, 0); /* success, wrong tag */
+    CHECK_STATUS(nl_fi_tbs_schedule_raw(raw, raw_len), NL_OK);
+    CHECK_STATUS(nl_platform_nv_blob_read(app, out, sizeof(out), &len, &found),
+                 NL_E_UNSUPPORTED);
+    nl_fi_tbs_mock(1);
+    raw_len = tbs_resp(raw, 0x1234u, 0x101u, NULL, 0); /* bad error tag */
+    CHECK_STATUS(nl_fi_tbs_schedule_raw(raw, raw_len), NL_OK);
+    CHECK_STATUS(nl_platform_nv_blob_read(app, out, sizeof(out), &len, &found),
+                 NL_E_UNSUPPORTED);
+    nl_fi_tbs_mock(1);
+    /* An error response may still carry the sessions tag. */
+    raw_len = tbs_resp(raw, 0x8002u, 0x101u, NULL, 0);
+    CHECK_STATUS(nl_fi_tbs_schedule_raw(raw, raw_len), NL_OK);
+    CHECK_STATUS(nl_platform_nv_blob_read(app, out, sizeof(out), &len, &found),
+                 NL_E_TPM);
+
+    /* Public-area parsing failures. */
+    nl_fi_tbs_mock(1);
+    raw_len = tbs_resp(raw, 0x8001u, 0, NULL, 0); /* no public area */
+    CHECK_STATUS(nl_fi_tbs_schedule_raw(raw, raw_len), NL_OK);
+    CHECK_STATUS(nl_platform_nv_blob_read(app, out, sizeof(out), &len, &found),
+                 NL_E_UNSUPPORTED);
+    nl_fi_tbs_mock(1);
+    memset(body, 0, sizeof(body));
+    tbs_put16(body, 10u); /* public area shorter than the fixed fields */
+    raw_len = tbs_resp(raw, 0x8001u, 0, body, 12u);
+    CHECK_STATUS(nl_fi_tbs_schedule_raw(raw, raw_len), NL_OK);
+    CHECK_STATUS(nl_platform_nv_blob_read(app, out, sizeof(out), &len, &found),
+                 NL_E_UNSUPPORTED);
+    nl_fi_tbs_mock(1);
+    memset(body, 0, sizeof(body));
+    tbs_put16(body, 20u); /* public area runs past the response */
+    raw_len = tbs_resp(raw, 0x8001u, 0, body, 14u);
+    CHECK_STATUS(nl_fi_tbs_schedule_raw(raw, raw_len), NL_OK);
+    CHECK_STATUS(nl_platform_nv_blob_read(app, out, sizeof(out), &len, &found),
+                 NL_E_UNSUPPORTED);
+    nl_fi_tbs_mock(1);
+    memset(body, 0, sizeof(body));
+    tbs_put16(body, 14u);
+    tbs_put16(body + 12u, 5u); /* authPolicy runs past the public area */
+    raw_len = tbs_resp(raw, 0x8001u, 0, body, 16u);
+    CHECK_STATUS(nl_fi_tbs_schedule_raw(raw, raw_len), NL_OK);
+    CHECK_STATUS(nl_platform_nv_blob_read(app, out, sizeof(out), &len, &found),
+                 NL_E_UNSUPPORTED);
+
+    /* NV_Read response validation. */
+    nl_fi_tbs_mock(1);
+    CHECK_STATUS(nl_fi_tbs_nv_seed(app, data, sizeof(data)), NL_OK);
+    CHECK_STATUS(nl_fi_tbs_schedule_pass(), NL_OK);
+    raw_len = tbs_resp(raw, 0x8002u, 0, NULL, 0); /* no TPM2B */
+    CHECK_STATUS(nl_fi_tbs_schedule_raw(raw, raw_len), NL_OK);
+    CHECK_STATUS(nl_platform_nv_blob_read(app, out, sizeof(out), &len, &found),
+                 NL_E_UNSUPPORTED);
+    nl_fi_tbs_mock(1);
+    CHECK_STATUS(nl_fi_tbs_nv_seed(app, data, sizeof(data)), NL_OK);
+    CHECK_STATUS(nl_fi_tbs_schedule_pass(), NL_OK);
+    memset(body, 0, sizeof(body));
+    tbs_put16(body, 10u); /* well-formed but shorter than the blob */
+    raw_len = tbs_resp(raw, 0x8002u, 0, body, 12u);
+    CHECK_STATUS(nl_fi_tbs_schedule_raw(raw, raw_len), NL_OK);
+    CHECK_STATUS(nl_platform_nv_blob_read(app, out, sizeof(out), &len, &found),
+                 NL_E_TPM);
+    nl_fi_tbs_mock(1);
+    CHECK_STATUS(nl_fi_tbs_nv_seed(app, data, sizeof(data)), NL_OK);
+    CHECK_STATUS(nl_fi_tbs_schedule_pass(), NL_OK);
+    memset(body, 0, sizeof(body));
+    tbs_put16(body, 10u); /* claims more data than the response carries */
+    raw_len = tbs_resp(raw, 0x8002u, 0, body, 4u);
+    CHECK_STATUS(nl_fi_tbs_schedule_raw(raw, raw_len), NL_OK);
+    CHECK_STATUS(nl_platform_nv_blob_read(app, out, sizeof(out), &len, &found),
+                 NL_E_UNSUPPORTED);
+    nl_fi_tbs_mock(1);
+    CHECK_STATUS(nl_fi_tbs_nv_seed(app, data, sizeof(data)), NL_OK);
+    CHECK_STATUS(nl_fi_tbs_schedule_pass(), NL_OK);
+    memset(body, 0, sizeof(body));
+    tbs_put16(body, (uint16_t)(NL_PLATFORM_NV_BLOB_SIZE + 1u)); /* too large */
+    raw_len = tbs_resp(raw, 0x8002u, 0, body, 2u + NL_PLATFORM_NV_BLOB_SIZE + 1u);
+    CHECK_STATUS(nl_fi_tbs_schedule_raw(raw, raw_len), NL_OK);
+    CHECK_STATUS(nl_platform_nv_blob_read(app, out, sizeof(out), &len, &found),
+                 NL_E_UNSUPPORTED);
+    nl_fi_tbs_mock(1);
+    CHECK_STATUS(nl_fi_tbs_nv_seed(app, data, sizeof(data)), NL_OK);
+    CHECK_STATUS(nl_fi_tbs_schedule_pass(), NL_OK);
+    CHECK_STATUS(nl_fi_tbs_schedule_rc(0x8Eu), NL_OK);
+    CHECK_STATUS(nl_platform_nv_blob_read(app, out, sizeof(out), &len, &found),
+                 NL_E_UNSUPPORTED);
+    nl_fi_tbs_mock(1);
+    CHECK_STATUS(nl_fi_tbs_nv_seed(app, data, sizeof(data)), NL_OK);
+    CHECK_STATUS(nl_fi_tbs_schedule_pass(), NL_OK);
+    CHECK_STATUS(nl_fi_tbs_schedule_rc(0x101u), NL_OK);
+    CHECK_STATUS(nl_platform_nv_blob_read(app, out, sizeof(out), &len, &found),
+                 NL_E_TPM);
+
+    /* Read-public failure during a write is mapped before any define. */
+    nl_fi_tbs_mock(1);
+    CHECK_STATUS(nl_fi_tbs_schedule_rc(0x8Eu), NL_OK);
+    CHECK_STATUS(nl_platform_nv_blob_write(app, data, sizeof(data)),
+                 NL_E_UNSUPPORTED);
+    nl_fi_tbs_mock(1);
+    CHECK_STATUS(nl_fi_tbs_schedule_rc(0x101u), NL_OK);
+    CHECK_STATUS(nl_platform_nv_blob_write(app, data, sizeof(data)), NL_E_TPM);
+    nl_fi_tbs_mock(1);
+    raw_len = tbs_resp(raw, 0x8001u, 0, NULL, 0); /* 10 bytes: NL_TBS_BAD */
+    CHECK_STATUS(nl_fi_tbs_schedule_raw(raw, raw_len), NL_OK);
+    CHECK_STATUS(nl_platform_nv_blob_write(app, data, sizeof(data)),
+                 NL_E_UNSUPPORTED);
+
+    /* Define-space error mapping during a write. */
+    nl_fi_tbs_mock(1);
+    CHECK_STATUS(nl_fi_tbs_schedule_pass(), NL_OK);
+    CHECK_STATUS(nl_fi_tbs_schedule_rc(0x8Eu), NL_OK);
+    CHECK_STATUS(nl_platform_nv_blob_write(app, data, sizeof(data)),
+                 NL_E_UNSUPPORTED);
+    nl_fi_tbs_mock(1);
+    CHECK_STATUS(nl_fi_tbs_schedule_pass(), NL_OK);
+    CHECK_STATUS(nl_fi_tbs_schedule_rc(0x14Bu), NL_OK); /* NV_SPACE */
+    CHECK_STATUS(nl_platform_nv_blob_write(app, data, sizeof(data)),
+                 NL_E_UNSUPPORTED);
+    /* TPM_E_COMMAND_BLOCKED: NV provisioning blocked by policy.  The anchor
+     * is optional, so this must not fail the surrounding check. */
+    nl_fi_tbs_mock(1);
+    CHECK_STATUS(nl_fi_tbs_schedule_pass(), NL_OK);
+    CHECK_STATUS(nl_fi_tbs_schedule_rc(0x80280400u), NL_OK);
+    CHECK_STATUS(nl_platform_nv_blob_write(app, data, sizeof(data)),
+                 NL_E_UNSUPPORTED);
+    /* A TBS error that is not a known "NV unavailable" code stays fatal. */
+    nl_fi_tbs_mock(1);
+    CHECK_STATUS(nl_fi_tbs_schedule_pass(), NL_OK);
+    CHECK_STATUS(nl_fi_tbs_schedule_rc(0x80284001u), NL_OK);
+    CHECK_STATUS(nl_platform_nv_blob_write(app, data, sizeof(data)),
+                 NL_E_TPM);
+    nl_fi_tbs_mock(1);
+    CHECK_STATUS(nl_fi_tbs_schedule_pass(), NL_OK);
+    CHECK_STATUS(nl_fi_tbs_schedule_rc(0x101u), NL_OK);
+    CHECK_STATUS(nl_platform_nv_blob_write(app, data, sizeof(data)),
+                 NL_E_TPM);
+    nl_fi_tbs_mock(1);
+    CHECK_STATUS(nl_fi_tbs_schedule_pass(), NL_OK);
+    CHECK_STATUS(nl_fi_tbs_schedule_fail(), NL_OK);
+    CHECK_STATUS(nl_platform_nv_blob_write(app, data, sizeof(data)),
+                 NL_E_UNSUPPORTED);
+
+    /* A define race (index already exists) still writes the blob. */
+    nl_fi_tbs_mock(1);
+    CHECK_STATUS(nl_fi_tbs_nv_seed(app, data, sizeof(data)), NL_OK);
+    CHECK_STATUS(nl_fi_tbs_schedule_rc(0x8Bu), NL_OK); /* read-public: missing */
+    CHECK_STATUS(nl_fi_tbs_schedule_rc(0x14Cu), NL_OK); /* NV_DEFINED */
+    CHECK_STATUS(nl_platform_nv_blob_write(app, data, sizeof(data)), NL_OK);
+
+    /* NV_Write error mapping. */
+    nl_fi_tbs_mock(1);
+    CHECK_STATUS(nl_fi_tbs_nv_seed(app, data, sizeof(data)), NL_OK);
+    CHECK_STATUS(nl_fi_tbs_schedule_pass(), NL_OK);
+    CHECK_STATUS(nl_fi_tbs_schedule_rc(0x8Eu), NL_OK);
+    CHECK_STATUS(nl_platform_nv_blob_write(app, data, sizeof(data)),
+                 NL_E_UNSUPPORTED);
+    nl_fi_tbs_mock(1);
+    CHECK_STATUS(nl_fi_tbs_nv_seed(app, data, sizeof(data)), NL_OK);
+    CHECK_STATUS(nl_fi_tbs_schedule_pass(), NL_OK);
+    CHECK_STATUS(nl_fi_tbs_schedule_rc(0x101u), NL_OK);
+    CHECK_STATUS(nl_platform_nv_blob_write(app, data, sizeof(data)),
+                 NL_E_TPM);
+    nl_fi_tbs_mock(1);
+    CHECK_STATUS(nl_fi_tbs_nv_seed(app, data, sizeof(data)), NL_OK);
+    CHECK_STATUS(nl_fi_tbs_schedule_pass(), NL_OK);
+    CHECK_STATUS(nl_fi_tbs_schedule_fail(), NL_OK);
+    CHECK_STATUS(nl_platform_nv_blob_write(app, data, sizeof(data)),
+                 NL_E_UNSUPPORTED);
+
+    /* NV_UndefineSpace error mapping and the already-gone case. */
+    nl_fi_tbs_mock(1);
+    CHECK_STATUS(nl_fi_tbs_schedule_rc(0x8Eu), NL_OK); /* read-public auth */
+    CHECK_STATUS(nl_platform_nv_blob_reset(app), NL_E_UNSUPPORTED);
+    nl_fi_tbs_mock(1);
+    raw_len = tbs_resp(raw, 0x8001u, 0, NULL, 0); /* 10 bytes: NL_TBS_BAD */
+    CHECK_STATUS(nl_fi_tbs_schedule_raw(raw, raw_len), NL_OK);
+    CHECK_STATUS(nl_platform_nv_blob_reset(app), NL_E_UNSUPPORTED);
+    nl_fi_tbs_mock(1);
+    CHECK_STATUS(nl_fi_tbs_nv_seed(app, data, sizeof(data)), NL_OK);
+    CHECK_STATUS(nl_fi_tbs_schedule_pass(), NL_OK);
+    CHECK_STATUS(nl_fi_tbs_schedule_rc(0x8Eu), NL_OK);
+    CHECK_STATUS(nl_platform_nv_blob_reset(app), NL_E_UNSUPPORTED);
+    nl_fi_tbs_mock(1);
+    CHECK_STATUS(nl_fi_tbs_nv_seed(app, data, sizeof(data)), NL_OK);
+    CHECK_STATUS(nl_fi_tbs_schedule_pass(), NL_OK);
+    CHECK_STATUS(nl_fi_tbs_schedule_rc(0x101u), NL_OK);
+    CHECK_STATUS(nl_platform_nv_blob_reset(app), NL_E_TPM);
+    nl_fi_tbs_mock(1);
+    CHECK_STATUS(nl_fi_tbs_nv_seed(app, data, sizeof(data)), NL_OK);
+    CHECK_STATUS(nl_fi_tbs_schedule_pass(), NL_OK);
+    CHECK_STATUS(nl_fi_tbs_schedule_fail(), NL_OK);
+    CHECK_STATUS(nl_platform_nv_blob_reset(app), NL_E_UNSUPPORTED);
+    nl_fi_tbs_mock(1);
+    CHECK_STATUS(nl_fi_tbs_nv_seed(app, data, sizeof(data)), NL_OK);
+    CHECK_STATUS(nl_fi_tbs_schedule_pass(), NL_OK);
+    CHECK_STATUS(nl_fi_tbs_schedule_rc(0x8Bu), NL_OK); /* already gone */
+    CHECK_STATUS(nl_platform_nv_blob_reset(app), NL_OK);
+
+    nl_fi_reset();
+#endif /* NODELOCK_TPM */
+}
+
 #else
 /* The Windows fault-injection seams only exist in an FI-enabled Windows
  * build; keep the test registry linkable everywhere else. */
 void test_windows_fi_platform(void) {}
 void test_windows_fi_tpm(void) {}
+void test_windows_fi_tbs_nv(void) {}
 #endif /* _WIN32 && NODELOCK_FAULT_INJECTION */

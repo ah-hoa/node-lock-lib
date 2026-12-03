@@ -978,4 +978,34 @@ nl_status nl_platform_collect_parts(nl_machine *machine, uint32_t flags) {
     return NL_OK;
 }
 
+#if !defined(NODELOCK_TPM)
+/* NODELOCK_TPM=OFF: NV anchors need the TPM backend. */
+nl_status nl_platform_nv_anchor_write(const char *app_name,
+                                      const char *record_name, int64_t value) {
+    (void)app_name;
+    (void)record_name;
+    (void)value;
+    return NL_E_UNSUPPORTED;
+}
+
+nl_status nl_platform_nv_anchor_read(const char *app_name,
+                                     const char *record_name, int64_t *value,
+                                     int *found) {
+    (void)app_name;
+    (void)record_name;
+    if (value != NULL) {
+        *value = 0;
+    }
+    if (found != NULL) {
+        *found = 0;
+    }
+    return NL_E_UNSUPPORTED;
+}
+
+nl_status nl_platform_nv_anchor_reset(const char *app_name) {
+    (void)app_name;
+    return NL_E_UNSUPPORTED;
+}
+#endif /* !NODELOCK_TPM */
+
 #endif /* __linux__ */

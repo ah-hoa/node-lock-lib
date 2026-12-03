@@ -86,8 +86,13 @@ void nl_test_store_file_path(const char *app, const char *name, char *out,
                              size_t cap);
 
 /* Remove the platform anchor record (registry/file) for an application so
- * anchoring tests start from a clean state. Safe on any app name. */
+ * anchoring tests start from a clean state.  Also drops the TPM NV index (or
+ * its fault-injection mock), so use nl_test_anchor_clear_local() when a test
+ * deliberately wants to model deletion of *local* state only.  Safe on any
+ * app name. */
 void nl_test_anchor_clear(const char *app_name);
+/* Remove only the file/registry anchor, leaving the TPM NV anchor intact. */
+void nl_test_anchor_clear_local(const char *app_name);
 
 /* ------------------------------------------------------------------ */
 /* Test registry                                                      */
@@ -154,6 +159,7 @@ void test_store_errors(void);
 void test_store_clock_malformed(void);
 void test_store_anchor(void);
 void test_store_crl_pin(void);
+void test_store_nv_anchor(void);
 
 void test_platform_machine(void);
 void test_platform_files(void);
@@ -162,6 +168,7 @@ void test_platform_tpm_required(void);
 void test_platform_anchor(void);
 void test_windows_fi_platform(void);
 void test_windows_fi_tpm(void);
+void test_windows_fi_tbs_nv(void);
 
 void test_mcdc_base64(void);
 void test_mcdc_tlv(void);
@@ -203,6 +210,8 @@ void test_fault_files(void);
 void test_fault_vfs(void);
 void test_fault_tpm(void);
 void test_fault_store(void);
+void test_fault_nv(void);
+void test_fault_tbs_mock(void);
 void test_fault_machine(void);
 void test_fault_check(void);
 

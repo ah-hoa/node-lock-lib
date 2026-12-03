@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: MIT
  */
 #include "test.h"
+#include "platform/fault_inject.h"
+#include "platform/platform.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -14,7 +16,7 @@
 #include <windows.h>
 #endif
 
-void nl_test_anchor_clear(const char *app_name) {
+static void nl_test_anchor_clear_os(const char *app_name) {
 #if defined(_WIN32)
     char key[256];
     if (app_name == NULL) {
@@ -40,6 +42,19 @@ void nl_test_anchor_clear(const char *app_name) {
     }
     remove(path);
 #endif
+}
+
+void nl_test_anchor_clear_local(const char *app_name) {
+    nl_test_anchor_clear_os(app_name);
+}
+
+void nl_test_anchor_clear(const char *app_name) {
+    nl_test_anchor_clear_os(app_name);
+#ifdef NODELOCK_FAULT_INJECTION
+    /* Keep the mock in sync even when the TPM probe is currently forced off. */
+    nl_fi_tpm_nv_clear_app(app_name);
+#endif
+    (void)nl_platform_nv_anchor_reset(app_name);
 }
 
 int nl_test_failures = 0;
@@ -120,6 +135,7 @@ static const test_case tests[] = {
     {"store_clock_malformed", test_store_clock_malformed},
     {"store_anchor", test_store_anchor},
     {"store_crl_pin", test_store_crl_pin},
+    {"store_nv_anchor", test_store_nv_anchor},
     {"platform_machine", test_platform_machine},
     {"platform_files", test_platform_files},
     {"platform_protect", test_platform_protect},
@@ -127,6 +143,7 @@ static const test_case tests[] = {
     {"platform_anchor", test_platform_anchor},
     {"windows_fi_platform", test_windows_fi_platform},
     {"windows_fi_tpm", test_windows_fi_tpm},
+    {"windows_fi_tbs_nv", test_windows_fi_tbs_nv},
     {"mcdc_base64", test_mcdc_base64},
     {"mcdc_tlv", test_mcdc_tlv},
     {"mcdc_policy", test_mcdc_policy},
@@ -164,6 +181,8 @@ static const test_case tests[] = {
     {"fault_vfs", test_fault_vfs},
     {"fault_tpm", test_fault_tpm},
     {"fault_store", test_fault_store},
+    {"fault_nv", test_fault_nv},
+    {"fault_tbs_mock", test_fault_tbs_mock},
     {"fault_machine", test_fault_machine},
     {"fault_check", test_fault_check},
     {"tpm_real", test_tpm_real},

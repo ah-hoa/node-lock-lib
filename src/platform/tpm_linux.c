@@ -406,6 +406,320 @@ nl_status nl_platform_tpm_unseal(const char *app_name, const uint8_t *data,
     return st;
 }
 
+/* ------------------------------------------------------------------ */
+/* TPM NV anchor table                                                */
+/* ------------------------------------------------------------------ */
+
+#define NL_TPM_NV_INDEX_BASE 0x01000000u
+#define NL_TPM_NV_INDEX_MASK 0x007FFFFFu
+
+/* A deterministic owner-hierarchy index in the 0x01000000-0x017FFFFF range.
+ * One index per application keeps NV space bounded and lets the shared table
+ * code address records by name. */
+static TPMI_RH_NV_INDEX nl_tpm_nv_index(const char *app_name) {
+    uint8_t hash[NL_CRYPTO_HASH_BYTES];
+    uint32_t value;
+
+    nl_crypto_hash(hash, app_name, strlen(app_name));
+    value = ((uint32_t)hash[0] << 16) | ((uint32_t)hash[1] << 8) |
+            (uint32_t)hash[2];
+    return (TPMI_RH_NV_INDEX)(NL_TPM_NV_INDEX_BASE |
+                              (value & NL_TPM_NV_INDEX_MASK));
+}
+
+/* Format-1 response codes carry a handle/session/parameter number in the high
+ * bits, so compare only the base byte (as the Windows TBS path does). */
+static int nl_tpm_nv_rc_is(TSS2_RC rc, TSS2_RC base) {
+    return (rc & 0xFFu) == (base & 0xFFu);
+}
+
+static int nl_tpm_nv_auth_error(TSS2_RC rc) {
+    return nl_tpm_nv_rc_is(rc, TPM2_RC_AUTH_FAIL) ||
+           nl_tpm_nv_rc_is(rc, TPM2_RC_BAD_AUTH) ||
+           nl_tpm_nv_rc_is(rc, TPM2_RC_AUTH_MISSING) ||
+           nl_tpm_nv_rc_is(rc, TPM2_RC_NV_AUTHORIZATION) ||
+           nl_tpm_nv_rc_is(rc, TPM2_RC_HIERARCHY);
+}
+
+static void nl_tpm_nv_close(ESYS_CONTEXT *ctx, ESYS_TR *nv) {
+    if (*nv != ESYS_TR_NONE) {
+        Esys_TR_Close(ctx, nv);
+        *nv = ESYS_TR_NONE;
+    }
+}
+
+static TSS2_RC nl_tpm_nv_public_size(ESYS_CONTEXT *ctx, ESYS_TR nv,
+                                     UINT16 *data_size) {
+    TPM2B_NV_PUBLIC *pub = NULL;
+    TPM2B_NAME *name = NULL;
+    TSS2_RC rc;
+
+    rc = Esys_NV_ReadPublic(ctx, nv, ESYS_TR_NONE, ESYS_TR_NONE,
+                            ESYS_TR_NONE, &pub, &name);
+    if (rc == TSS2_RC_SUCCESS) {
+        *data_size = pub->nvPublic.dataSize;
+    }
+    Esys_Free(pub);
+    Esys_Free(name);
+    return rc;
+}
+
+/* Return a handle for the app's NV index.  With create == 0 an absent index
+ * is not an error: *nv is left at ESYS_TR_NONE. */
+static nl_status nl_tpm_nv_ensure(ESYS_CONTEXT *ctx, TPMI_RH_NV_INDEX index,
+                                  int create, ESYS_TR *nv) {
+    ESYS_TR handle = ESYS_TR_NONE;
+    ESYS_TR created = ESYS_TR_NONE;
+    TPM2B_AUTH auth;
+    TPM2B_NV_PUBLIC pub;
+    UINT16 data_size = 0;
+    TSS2_RC rc;
+
+    *nv = ESYS_TR_NONE;
+    rc = Esys_TR_FromTPMPublic(ctx, (TPM2_HANDLE)index, ESYS_TR_NONE,
+                               ESYS_TR_NONE, ESYS_TR_NONE, &handle);
+    if (rc == TSS2_RC_SUCCESS) {
+        rc = nl_tpm_nv_public_size(ctx, handle, &data_size);
+        if (rc != TSS2_RC_SUCCESS) {
+            nl_tpm_nv_close(ctx, &handle);
+            return NL_E_TPM;
+        }
+        if (data_size != NL_PLATFORM_NV_BLOB_SIZE) {
+            nl_tpm_nv_close(ctx, &handle);
+            return NL_E_TPM;
+        }
+        *nv = handle;
+        return NL_OK;
+    }
+    /* Only a missing handle means "no index yet".  Any other error (a TPM
+     * fault, an authorization failure) must not be mistaken for an absent
+     * anchor: reads would then silently ignore a newer high-water mark. */
+    if (!nl_tpm_nv_rc_is(rc, TPM2_RC_HANDLE)) {
+        return nl_tpm_nv_auth_error(rc) ? NL_E_UNSUPPORTED : NL_E_TPM;
+    }
+    if (!create) {
+        return NL_OK;
+    }
+
+    memset(&auth, 0, sizeof(auth));
+    memset(&pub, 0, sizeof(pub));
+    pub.size = (UINT16)(4u + 2u + 4u + 2u + 2u);
+    pub.nvPublic.nvIndex = index;
+    pub.nvPublic.nameAlg = TPM2_ALG_SHA256;
+    pub.nvPublic.attributes = TPMA_NV_OWNERWRITE | TPMA_NV_OWNERREAD |
+                              TPMA_NV_AUTHWRITE | TPMA_NV_AUTHREAD |
+                              TPMA_NV_NO_DA;
+    pub.nvPublic.authPolicy.size = 0;
+    pub.nvPublic.dataSize = NL_PLATFORM_NV_BLOB_SIZE;
+    rc = Esys_NV_DefineSpace(ctx, ESYS_TR_RH_OWNER, ESYS_TR_PASSWORD,
+                             ESYS_TR_NONE, ESYS_TR_NONE, &auth, &pub,
+                             &created);
+    nl_tpm_nv_close(ctx, &created);
+    if (rc != TSS2_RC_SUCCESS) {
+        /* A concurrent writer may have defined the index between our lookup
+         * and this call.  Retry the lookup once before giving up. */
+        if (!nl_tpm_nv_rc_is(rc, TPM2_RC_NV_DEFINED)) {
+            return NL_E_UNSUPPORTED;
+        }
+        rc = Esys_TR_FromTPMPublic(ctx, (TPM2_HANDLE)index, ESYS_TR_NONE,
+                                   ESYS_TR_NONE, ESYS_TR_NONE, &handle);
+        if (rc != TSS2_RC_SUCCESS) {
+            return NL_E_UNSUPPORTED;
+        }
+        *nv = handle;
+        return NL_OK;
+    }
+    rc = Esys_TR_FromTPMPublic(ctx, (TPM2_HANDLE)index, ESYS_TR_NONE,
+                               ESYS_TR_NONE, ESYS_TR_NONE, &handle);
+    if (rc != TSS2_RC_SUCCESS) {
+        return NL_E_UNSUPPORTED;
+    }
+    *nv = handle;
+    return NL_OK;
+}
+
+nl_status nl_platform_nv_blob_read(const char *app_name, uint8_t *out,
+                                   size_t cap, size_t *out_len, int *found) {
+    ESYS_CONTEXT *ctx = NULL;
+    TSS2_TCTI_CONTEXT *tcti = NULL;
+    TPMI_RH_NV_INDEX index;
+    ESYS_TR nv = ESYS_TR_NONE;
+    TPM2B_MAX_NV_BUFFER *data = NULL;
+    TSS2_RC rc;
+    nl_status st;
+
+    if (app_name == NULL || out == NULL || out_len == NULL || found == NULL ||
+        cap < NL_PLATFORM_NV_BLOB_SIZE) {
+        return NL_E_INVALID_ARGUMENT;
+    }
+    *out_len = 0;
+    *found = 0;
+#ifdef NODELOCK_FAULT_INJECTION
+    if (nl_fi_tpm_override() == 0) {
+        return NL_E_TPM;
+    }
+    if (nl_fi_tpm_override() > 0) {
+        return (nl_status)nl_fi_tpm_nv_read_fake(app_name, out, cap, out_len,
+                                                 found);
+    }
+#endif
+    if (nl_tpm_init(&ctx, &tcti) != TSS2_RC_SUCCESS) {
+        return NL_E_UNSUPPORTED;
+    }
+    index = nl_tpm_nv_index(app_name);
+    st = nl_tpm_nv_ensure(ctx, index, 0, &nv);
+    if (st != NL_OK || nv == ESYS_TR_NONE) {
+        nl_tpm_fini(ctx, tcti);
+        return st;
+    }
+    rc = Esys_NV_Read(ctx, ESYS_TR_RH_OWNER, nv, ESYS_TR_PASSWORD,
+                      ESYS_TR_NONE, ESYS_TR_NONE,
+                      (UINT16)NL_PLATFORM_NV_BLOB_SIZE, 0, &data);
+    if (rc == TSS2_RC_SUCCESS) {
+        memcpy(out, data->buffer, NL_PLATFORM_NV_BLOB_SIZE);
+        *out_len = NL_PLATFORM_NV_BLOB_SIZE;
+        *found = 1;
+        st = NL_OK;
+    } else if (nl_tpm_nv_auth_error(rc)) {
+        st = NL_E_UNSUPPORTED;
+    } else {
+        st = NL_E_TPM;
+    }
+    Esys_Free(data);
+    nl_tpm_nv_close(ctx, &nv);
+    nl_tpm_fini(ctx, tcti);
+    return st;
+}
+
+nl_status nl_platform_nv_blob_write(const char *app_name,
+                                    const uint8_t *data, size_t len) {
+    ESYS_CONTEXT *ctx = NULL;
+    TSS2_TCTI_CONTEXT *tcti = NULL;
+    TPMI_RH_NV_INDEX index;
+    ESYS_TR nv = ESYS_TR_NONE;
+    TPM2B_MAX_NV_BUFFER buffer;
+    TSS2_RC rc;
+    nl_status st;
+
+    if (app_name == NULL || data == NULL ||
+        len != NL_PLATFORM_NV_BLOB_SIZE) {
+        return NL_E_INVALID_ARGUMENT;
+    }
+#ifdef NODELOCK_FAULT_INJECTION
+    if (nl_fi_tpm_override() == 0) {
+        return NL_E_TPM;
+    }
+    if (nl_fi_tpm_override() > 0) {
+        return (nl_status)nl_fi_tpm_nv_write_fake(app_name, data, len);
+    }
+#endif
+    if (nl_tpm_init(&ctx, &tcti) != TSS2_RC_SUCCESS) {
+        return NL_E_UNSUPPORTED;
+    }
+    index = nl_tpm_nv_index(app_name);
+    st = nl_tpm_nv_ensure(ctx, index, 1, &nv);
+    if (st != NL_OK) {
+        nl_tpm_fini(ctx, tcti);
+        return st;
+    }
+    memset(&buffer, 0, sizeof(buffer));
+    buffer.size = (UINT16)len;
+    memcpy(buffer.buffer, data, len);
+    rc = Esys_NV_Write(ctx, ESYS_TR_RH_OWNER, nv, ESYS_TR_PASSWORD,
+                       ESYS_TR_NONE, ESYS_TR_NONE, &buffer, 0);
+    if (rc == TSS2_RC_SUCCESS) {
+        st = NL_OK;
+    } else if (nl_tpm_nv_auth_error(rc)) {
+        st = NL_E_UNSUPPORTED;
+    } else {
+        st = NL_E_TPM;
+    }
+    nl_tpm_nv_close(ctx, &nv);
+    nl_tpm_fini(ctx, tcti);
+    return st;
+}
+
+nl_status nl_platform_nv_blob_reset(const char *app_name) {
+    ESYS_CONTEXT *ctx = NULL;
+    TSS2_TCTI_CONTEXT *tcti = NULL;
+    TPMI_RH_NV_INDEX index;
+    ESYS_TR nv = ESYS_TR_NONE;
+    TSS2_RC rc;
+    nl_status st;
+
+    if (app_name == NULL) {
+        return NL_E_INVALID_ARGUMENT;
+    }
+#ifdef NODELOCK_FAULT_INJECTION
+    if (nl_fi_tpm_override() == 0) {
+        return NL_E_TPM;
+    }
+    if (nl_fi_tpm_override() > 0) {
+        return (nl_status)nl_fi_tpm_nv_reset_fake(app_name);
+    }
+#endif
+    if (nl_tpm_init(&ctx, &tcti) != TSS2_RC_SUCCESS) {
+        return NL_E_UNSUPPORTED;
+    }
+    index = nl_tpm_nv_index(app_name);
+    st = nl_tpm_nv_ensure(ctx, index, 0, &nv);
+    if (st != NL_OK || nv == ESYS_TR_NONE) {
+        nl_tpm_fini(ctx, tcti);
+        return st;
+    }
+    rc = Esys_NV_UndefineSpace(ctx, ESYS_TR_RH_OWNER, nv, ESYS_TR_PASSWORD,
+                               ESYS_TR_NONE, ESYS_TR_NONE);
+    if (rc == TSS2_RC_SUCCESS) {
+        st = NL_OK;
+    } else if (nl_tpm_nv_auth_error(rc)) {
+        st = NL_E_UNSUPPORTED;
+    } else {
+        st = NL_E_TPM;
+    }
+    nl_tpm_nv_close(ctx, &nv);
+    nl_tpm_fini(ctx, tcti);
+    return st;
+}
+
+#ifdef NODELOCK_FAULT_INJECTION
+int nl_fi_tpm_nv_test_auth_error(uint32_t rc) {
+    return nl_tpm_nv_auth_error((TSS2_RC)rc);
+}
+
+/* Define the app's NV index with a size the anchor code rejects, so tests can
+ * drive the "existing index has the wrong size" failure path. */
+int nl_fi_tpm_nv_seed_wrong_size(const char *app_name) {
+    ESYS_CONTEXT *ctx = NULL;
+    TSS2_TCTI_CONTEXT *tcti = NULL;
+    TPM2B_AUTH auth;
+    TPM2B_NV_PUBLIC pub;
+    ESYS_TR created = ESYS_TR_NONE;
+    TPMI_RH_NV_INDEX index;
+    TSS2_RC rc;
+
+    if (nl_tpm_init(&ctx, &tcti) != TSS2_RC_SUCCESS) {
+        return (int)TSS2_TCTI_RC_IO_ERROR;
+    }
+    index = nl_tpm_nv_index(app_name);
+    memset(&auth, 0, sizeof(auth));
+    memset(&pub, 0, sizeof(pub));
+    pub.size = (UINT16)(4u + 2u + 4u + 2u + 2u);
+    pub.nvPublic.nvIndex = index;
+    pub.nvPublic.nameAlg = TPM2_ALG_SHA256;
+    pub.nvPublic.attributes = TPMA_NV_OWNERWRITE | TPMA_NV_OWNERREAD |
+                              TPMA_NV_AUTHWRITE | TPMA_NV_AUTHREAD |
+                              TPMA_NV_NO_DA;
+    pub.nvPublic.authPolicy.size = 0;
+    pub.nvPublic.dataSize = NL_PLATFORM_NV_BLOB_SIZE + 1u;
+    rc = Esys_NV_DefineSpace(ctx, ESYS_TR_RH_OWNER, ESYS_TR_PASSWORD,
+                             ESYS_TR_NONE, ESYS_TR_NONE, &auth, &pub,
+                             &created);
+    nl_tpm_nv_close(ctx, &created);
+    nl_tpm_fini(ctx, tcti);
+    return (int)rc;
+}
+#endif
+
 #else /* !NODELOCK_HAVE_TSS2 */
 
 int nl_platform_tpm_available(void) {
@@ -467,6 +781,33 @@ nl_status nl_platform_tpm_unseal(const char *app_name, const uint8_t *data,
     (void)len;
     (void)out;
     (void)out_len;
+    return NL_E_UNSUPPORTED;
+}
+
+nl_status nl_platform_nv_blob_read(const char *app_name, uint8_t *out,
+                                   size_t cap, size_t *out_len, int *found) {
+    (void)app_name;
+    (void)out;
+    (void)cap;
+    if (out_len != NULL) {
+        *out_len = 0;
+    }
+    if (found != NULL) {
+        *found = 0;
+    }
+    return NL_E_UNSUPPORTED;
+}
+
+nl_status nl_platform_nv_blob_write(const char *app_name,
+                                    const uint8_t *data, size_t len) {
+    (void)app_name;
+    (void)data;
+    (void)len;
+    return NL_E_UNSUPPORTED;
+}
+
+nl_status nl_platform_nv_blob_reset(const char *app_name) {
+    (void)app_name;
     return NL_E_UNSUPPORTED;
 }
 
