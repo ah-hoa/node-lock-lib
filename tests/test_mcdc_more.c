@@ -203,7 +203,17 @@ void test_mcdc_key_more(void) {
     uint8_t tlv[256];
     nl_tlv_writer w;
 
-    fill_hash(kHash, sizeof(kHash));
+    /* Materialize a real Ed25519 public key from a fixed seed.  A synthetic
+     * byte pattern is not necessarily a curve point: libsodium rejects such
+     * values outright, so the well-formed payload below would be reported as
+     * malformed under the sodium backend. */
+    {
+        uint8_t seed[NL_CRYPTO_SEED_BYTES];
+        uint8_t secret[NL_CRYPTO_SECRET_KEY_BYTES];
+        fill_hash(seed, sizeof(seed));
+        CHECK_INT(nl_crypto_sign_keypair(kHash, secret, seed), 0);
+        nl_crypto_zero(secret, sizeof(secret));
+    }
     memset(&key, 0, sizeof(key));
     key.kid = 5;
     memcpy(key.public_key, kHash, NL_PUBLIC_KEY_BYTES);
